@@ -48,7 +48,7 @@ def display_careloop_logo(width):
     """Display the exact uploaded Careloop logo embedded in this app."""
     st.image(BytesIO(base64.b64decode(LOGO_BASE64)), width=width)
 CHAT_MODEL = os.getenv("CARELOOP_GEMINI_MODEL", "gemini-3.5-flash-lite")
-TTS_MODEL = os.getenv("CARELOOP_TTS_MODEL", "gemini-3.8-flash-lite-tts")
+TTS_MODEL = os.getenv("CARELOOP_TTS_MODEL", "gemini-3.8-flash-tts")
 # Gemini handles text, transcription and spoken replies; no OpenAI client is used.
 
 # 15 carefully selected language choices. English is the fallback language.
@@ -656,7 +656,10 @@ def get_client():
     except Exception:
         key = ""
     key = key or os.getenv("GEMINI_API_KEY", "")
-    return genai.Client(api_key=key) if key else None
+    return genai.Client(
+    api_key=key,
+    http_options={"api_version": "v1beta"}
+) if key else None
 
 
 def get_translation(client, language):
