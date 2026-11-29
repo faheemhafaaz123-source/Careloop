@@ -1,0 +1,102 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+:root{color-scheme:light}*{box-sizing:border-box}body{margin:0;font-family:Inter,system-ui,-apple-system,sans-serif;color:#28213f}
+.panel{border:1px solid #e6def7;border-radius:18px;padding:16px;background:linear-gradient(135deg,#fbf9ff,#f5f7ff);}
+.top{display:flex;align-items:center;gap:10px}.dot{width:11px;height:11px;border-radius:50%;background:#9b91ad}.dot.on{background:#18a66a;box-shadow:0 0 0 5px #18a66a20}
+.status{font-weight:700;font-size:15px}.hint{font-size:13px;color:#6f687e;margin:8px 0 14px}
+.controls{display:flex;gap:10px;flex-wrap:wrap}button{border:0;border-radius:12px;padding:11px 16px;font-size:14px;font-weight:700;cursor:pointer}
+#start{background:#5b3bb7;color:white}#stop{background:#eee9f7;color:#55476d}button:disabled{opacity:.45;cursor:not-allowed}
+#transcript{font-size:13px;color:#625b70;margin-top:12px;white-space:pre-wrap;overflow-wrap:anywhere}
+#error{font-size:12px;color:#a32d45;margin-top:8px}
+</style></head>
+<body>
+<div class="panel">
+ <div class="top"><span id="dot" class="dot"></span><span id="status" class="status">Ready to start</span></div>
+ <div class="hint" id="hint">Tap Start, allow microphone access, and speak naturally. Careloop will reply aloud and listen again.</div>
+ <div class="controls"><button id="start">🎙️ Start Live Voice</button><button id="stop" disabled>End Conversation</button></div>
+ <div id="transcript"></div><div id="error"></div>
+</div>
+<script>
+(function(){
+ const startBtn=document.getElementById('start'), stopBtn=document.getElementById('stop');
+ const statusEl=document.getElementById('status'), dot=document.getElementById('dot');
+ const transcriptEl=document.getElementById('transcript'), errorEl=document.getElementById('error');
+ let recognition=null, active=false, awaitingReply=false, currentLang='en-IN', lastAudioId='', lastResumeToken='';
+ let audio=null, restartTimer=null;
+ function send(value){window.parent.postMessage({isStreamlitMessage:true,type:'streamlit:setComponentValue',value},'*');}
+ function height(){window.parent.postMessage({isStreamlitMessage:true,type:'streamlit:setFrameHeight',height:210},'*');}
+ function status(s,on){statusEl.textContent=s;dot.classList.toggle('on',!!on);}
+ function stopRecognition(){try{if(recognition) recognition.stop();}catch(e){}}
+ function makeRecognition(){
+   const SR=window.SpeechRecognition||window.webkitSpeechRecognition;
+   if(!SR){errorEl.textContent='Speech recognition is not supported in this browser. Try Chrome or Edge.';return null;}
+   const r=new SR();r.lang=currentLang;r.continuous=true;r.interimResults=true;r.maxAlternatives=1;
+   r.onresult=(event)=>{
+     let interim='', finalText='';
+     for(let i=event.resultIndex;i<event.results.length;i++){
+       const text=event.results[i][0].transcript;
+       if(event.results[i].isFinal) finalText+=text; else interim+=text;
+     }
+     if(interim) transcriptEl.textContent='Hearing: '+interim;
+     if(finalText.trim()){
+       awaitingReply=true;status('Thinking…',false);transcriptEl.textContent='You: '+finalText.trim();
+       send({kind:'transcript',id:String(Date.now())+'-'+Math.random().toString(16).slice(2),text:finalText.trim()});
+       stopRecognition();
+     }
+   };
+   r.onerror=(event)=>{
+     if(event.error==='not-allowed'||event.error==='service-not-allowed'){
+       active=false;awaitingReply=false;status('Microphone permission needed',false);errorEl.textContent='Allow microphone access in your browser, then tap Start again.';send({kind:'error',message:event.error});
+     } else if(event.error!=='no-speech'&&event.error!=='aborted'){
+       errorEl.textContent='Speech recognition: '+event.error;
+     }
+   };
+   r.onend=()=>{
+     if(active&&!awaitingReply){clearTimeout(restartTimer);restartTimer=setTimeout(startRecognition,450);}
+   };
+   return r;
+ }
+ function startRecognition(){
+   if(!active||awaitingReply)return;
+   try{if(!recognition)recognition=makeRecognition();if(!recognition)return;recognition.lang=currentLang;recognition.start();status('Listening… speak now',true);}
+   catch(e){if(e.name!=='InvalidStateError')errorEl.textContent='Could not start microphone: '+e.message;}
+ }
+ function start(){
+   errorEl.textContent='';transcriptEl.textContent='';active=true;awaitingReply=false;
+   recognition=makeRecognition();if(!recognition){active=false;return;}
+   startBtn.disabled=true;stopBtn.disabled=false;send({kind:'started'});startRecognition();
+ }
+ function stop(){
+   active=false;awaitingReply=false;clearTimeout(restartTimer);stopRecognition();
+   if(audio){audio.pause();audio=null;}
+   startBtn.disabled=false;stopBtn.disabled=true;status('Conversation ended',false);send({kind:'stopped'});
+ }
+ startBtn.addEventListener('click',start);stopBtn.addEventListener('click',stop);
+ function playReply(b64,id){
+   if(!b64||!id||id===lastAudioId)return;
+   lastAudioId=id;awaitingReply=true;status('Careloop is speaking…',false);
+   try{
+     if(audio){audio.pause();audio=null;}
+     audio=new Audio('data:audio/wav;base64,'+b64);
+     audio.onended=()=>{audio=null;awaitingReply=false;if(active){status('Listening… speak now',true);startRecognition();}else status('Reply finished',false);};
+     audio.onerror=()=>{audio=null;awaitingReply=false;errorEl.textContent='Could not play the reply. Tap Start to continue.';status('Audio playback issue',false);};
+     const p=audio.play();if(p&&p.catch)p.catch(()=>{awaitingReply=false;errorEl.textContent='Browser blocked automatic audio. Tap Start again, then allow sound playback.';status('Tap Start to resume',false);startBtn.disabled=false;stopBtn.disabled=!active;});
+   }catch(e){awaitingReply=false;errorEl.textContent='Audio playback failed: '+e.message;}
+ }
+ function handleRender(data){
+   const args=data.args||{};currentLang=args.speech_lang||'en-IN';
+   if(args.reset){stop();}
+   if(args.audio_id&&args.audio_id!==lastAudioId)playReply(args.audio_b64,args.audio_id);
+   if(args.resume_token&&args.resume_token!==lastResumeToken){lastResumeToken=args.resume_token;if(active&&!args.audio_b64){awaitingReply=false;startRecognition();}}
+   if(args.server_error){errorEl.textContent=args.server_error;}
+ }
+ window.addEventListener('message',(event)=>{
+   const d=event.data||{};
+   if(d.type==='streamlit:render')handleRender(d);
+ });
+ window.parent.postMessage({isStreamlitMessage:true,type:'streamlit:componentReady',apiVersion:1},'*');height();
+})();
+</script></body></html>
