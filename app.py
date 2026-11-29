@@ -860,10 +860,9 @@ def make_speech(client, text_to_speak):
     # generate_content() route rejects speech_config for this request.
     interaction = client.interactions.create(
         model=TTS_MODEL,
-        input=(
-            "Speak clearly and naturally. Match the language of this text: "
-            f"{text_to_speak[:4000]}"
-        ),
+        # Send only the reply text to TTS. The previous instruction was
+        # being spoken aloud as part of the generated audio.
+        input=text_to_speak[:4000],
         response_format={"type": "audio"},
         generation_config={
             "speech_config": [
