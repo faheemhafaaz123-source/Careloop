@@ -834,22 +834,30 @@ def transcribe_audio(client, audio_file):
 
 
 def make_speech(client, text_to_speak):
-    """Generate WAV audio with Gemini text-to-speech."""
-    response = client.models.generate_content(
+    """Generate WAV audio with Gemini TTS using the Interactions API."""
+    # Gemini's current TTS guide uses the Interactions API. The older
+    # generate_content() route rejects speech_config for this request.
+    interaction = client.interactions.create(
         model=TTS_MODEL,
-        contents=f"Speak clearly and naturally. Match the language of this text: {text_to_speak[:4000]}",
-        config=types.GenerateContentConfig(
-            response_modalities=["AUDIO"],
-            speech_config=types.SpeechConfig(
-                voice_config=types.VoiceConfig(
-                    prebuilt_voice_config=types.PrebuiltVoiceConfig(
-                        voice_name="Kore"
-                    )
-                )
-            ),
+        input=(
+            "Speak clearly and naturally. Match the language of this text: "
+            f"{text_to_speak[:4000]}"
         ),
+        response_format={"type": "audio"},
+        generation_config={
+            "speech_config": [
+                {"voice": "Kore"}
+            ]
+        },
     )
-    audio_data = response.candidates[0].content.parts[0].inline_data.data
+
+    output_audio = getattr(interaction, "output_audio", None)
+    encoded_audio = getattr(output_audio, "data", None) if output_audio else None
+    if not encoded_audio:
+        raise RuntimeError("Gemini returned no audio. Please try a shorter reply.")
+
+    # The Interactions API returns the audio payload as base64-encoded PCM.
+    audio_data = base64.b64decode(encoded_audio)
     wav_buffer = BytesIO()
     with wave.open(wav_buffer, "wb") as wav_file:
         wav_file.setnchannels(1)
