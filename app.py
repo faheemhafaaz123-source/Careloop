@@ -651,7 +651,8 @@ def create_user(name, email, password):
         conn.execute("""
             INSERT INTO users(email, name, password_hash, salt, created_at)
             VALUES (?, ?, ?, ?, ?)
-        """, (email, name.strip(), hashed, salt, datetime.now().isoformat()))
+        """, (email, name.strip(), hashed, salt,
+              datetime.now(ZoneInfo("Asia/Kolkata")).isoformat()))
 
 
 def authenticate(email, password):
@@ -1971,8 +1972,15 @@ def creator_users_page():
     for name, email, created_at in rows:
         if created_at:
             try:
-                created = datetime.fromisoformat(created_at).strftime("%d %b %Y, %I:%M %p")
-            except ValueError:
+                registered_at = datetime.fromisoformat(created_at)
+                # Older Careloop registrations were saved as naive timestamps.
+                # Streamlit Cloud runs in UTC, so interpret those values as UTC
+                # before converting them to the user's Indian time zone.
+                if registered_at.tzinfo is None:
+                    registered_at = registered_at.replace(tzinfo=ZoneInfo("UTC"))
+                registered_at = registered_at.astimezone(ZoneInfo("Asia/Kolkata"))
+                created = registered_at.strftime("%d %b %Y, %I:%M %p")
+            except (ValueError, TypeError):
                 created = created_at
         else:
             created = tr("not_available")
