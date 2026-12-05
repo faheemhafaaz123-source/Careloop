@@ -1000,9 +1000,10 @@ def dashboard():
     emergency_help_panel()
 
 
-def companion_page(client):
-    st.markdown("## 💬 " + tr("companion"))
-    st.caption(tr("chat_caption"))
+def live_voice_page(client):
+    """Standalone hands-free voice conversation page."""
+    st.markdown("## 🎧 Careloop Live Voice")
+    st.caption("Start once, speak naturally, and Careloop will answer aloud and listen again. No Send button is needed.")
     if "chat_history" not in st.session_state:
         st.session_state.chat_history = []
 
@@ -1059,6 +1060,19 @@ def companion_page(client):
                 st.session_state.live_voice_server_error = f"Careloop couldn't complete that reply: {type(exc).__name__}: {exc}"
             st.session_state.live_voice_resume_token = event_id
             st.rerun()
+
+    st.markdown("---")
+    st.markdown("### 💬 Conversation")
+    for item in st.session_state.chat_history:
+        with st.chat_message(item["role"]):
+            st.markdown(item["content"])
+
+
+def companion_page(client):
+    st.markdown("## 💬 " + tr("companion"))
+    st.caption(tr("chat_caption"))
+    if "chat_history" not in st.session_state:
+        st.session_state.chat_history = []
 
     st.markdown("---")
     st.markdown("### 💬 Text chat")
@@ -1902,7 +1916,7 @@ def main():
             st.rerun()
 
         pages = [
-            tr("dashboard"), tr("companion"), tr("quiz"),
+            tr("dashboard"), tr("companion"), "🎧 Live Voice", tr("quiz"),
             tr("reminders"), tr("profile"), "AI Image Generator", "Find Any Location",
         ]
         if st.session_state.get("is_creator", False):
@@ -1936,6 +1950,8 @@ def main():
         dashboard()
     elif page == tr("companion"):
         companion_page(client)
+    elif page == "🎧 Live Voice":
+        live_voice_page(client)
     elif page == tr("quiz"):
         quiz_page(client)
     elif page == tr("reminders"):
