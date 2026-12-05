@@ -807,6 +807,56 @@ def tr(key):
     return translations.get(key, UI_EN.get(key, key))
 
 
+LIVE_LANGUAGE_ALIASES = {
+    "English": ["english", "speak english", "talk in english"],
+    "Tamil": ["speak in tamil", "talk in tamil", "reply in tamil", "tamil-la", "tamil la", "tamila pesu", "tamil pesu", "tamilil pesu", "tamil-le pesu"],
+    "Kannada": ["speak in kannada", "talk in kannada", "reply in kannada", "kannada-li", "kannadadalli", "kannada pesu", "kannada li mathadi"],
+    "Hindi": ["speak in hindi", "talk in hindi", "reply in hindi", "hindi mein", "hindi me", "hindi bolo", "hindi mein bolo"],
+    "Telugu": ["telugu", "telugu lo", "telugu matladu"],
+    "Malayalam": ["malayalam", "malayalathil", "malayalam samsarikkoo"],
+    "Bengali": ["bengali", "bangla"],
+    "Marathi": ["marathi"], "Gujarati": ["gujarati"], "Punjabi": ["punjabi"],
+    "Urdu": ["urdu"], "Arabic": ["arabic"], "French": ["french"],
+    "Spanish": ["spanish"], "German": ["german"], "Japanese": ["japanese"],
+    "Chinese (Simplified)": ["chinese", "mandarin"], "Portuguese": ["portuguese"],
+    "Russian": ["russian"], "Italian": ["italian"], "Korean": ["korean"],
+    "Turkish": ["turkish"], "Dutch": ["dutch"], "Thai": ["thai"],
+    "Vietnamese": ["vietnamese"], "Indonesian": ["indonesian"], "Malay": ["malay"],
+}
+
+
+def detect_live_language(transcript, fallback):
+    """Detect explicit language-switch commands and native-script transcripts."""
+    text = str(transcript or "").strip().lower()
+    if not text:
+        return fallback, False
+    # Native-script detection works when the browser's recognizer returns native text.
+    script_checks = [
+        ("Tamil", r"[\u0B80-\u0BFF]"), ("Kannada", r"[\u0C80-\u0CFF]"),
+        ("Hindi", r"[\u0900-\u097F]"), ("Telugu", r"[\u0C00-\u0C7F]"),
+        ("Malayalam", r"[\u0D00-\u0D7F]"), ("Bengali", r"[\u0980-\u09FF]"),
+        ("Gujarati", r"[\u0A80-\u0AFF]"), ("Punjabi", r"[\u0A00-\u0A7F]"),
+        ("Arabic", r"[\u0600-\u06FF]"), ("Thai", r"[\u0E00-\u0E7F]"),
+        ("Japanese", r"[\u3040-\u30FF]"), ("Korean", r"[\uAC00-\uD7AF]"),
+        ("Chinese (Simplified)", r"[\u4E00-\u9FFF]"),
+    ]
+    for language, pattern in script_checks:
+        if re.search(pattern, text):
+            return language, True
+    # Recognise common explicit commands, including transliterated South Indian phrases.
+    for language, aliases in LIVE_LANGUAGE_ALIASES.items():
+        for alias in sorted(aliases, key=len, reverse=True):
+            if alias in text:
+                return language, True
+    command = re.search(r"\b(?:speak|talk|reply|respond)\s+(?:to me )?in\s+([a-z][a-z ()-]{1,30})", text)
+    if command:
+        requested = command.group(1).strip(" .,!?")
+        for language in LANGUAGES:
+            if requested == language.lower():
+                return language, True
+    return fallback, False
+
+
 def ask_ai(client, messages, language, name):
     instructions = f"""
 You are Careloop, a friendly, thoughtful everyday AI companion.
@@ -1003,9 +1053,11 @@ def dashboard():
 def live_voice_page(client):
     """Standalone hands-free voice conversation page."""
     st.markdown("## 🎧 Careloop Live Voice")
-    st.caption("Start once, speak naturally, and Careloop will answer aloud and listen again. No Send button is needed.")
+    st.caption("Start once, speak naturally, and Careloop will answer aloud and listen again. Say “Speak in Tamil”, “Kannada-li maathadi”, or “Speak in English” to switch languages.")
     if "chat_history" not in st.session_state:
         st.session_state.chat_history = []
+    if "live_voice_language" not in st.session_state:
+        st.session_state.live_voice_language = st.session_state.language
 
     # Dedicated hands-free voice mode. The browser handles microphone capture and
     # speech recognition; Gemini handles the conversation and the existing TTS.
@@ -1025,7 +1077,7 @@ def live_voice_page(client):
         st.session_state.live_voice_server_error = ""
 
     live_event = LIVE_VOICE_COMPONENT(
-        speech_lang=SPEECH_LOCALES.get(st.session_state.language, "en-IN"),
+        speech_lang=SPEECH_LOCALES.get(st.session_state.live_voice_language, "en-IN"),
         reply_id=st.session_state.live_voice_reply_id,
         reply_text=st.session_state.live_voice_reply_text,
         audio_id=st.session_state.live_voice_audio_id,
@@ -1044,11 +1096,15 @@ def live_voice_page(client):
             st.session_state.live_voice_audio_b64 = ""
             st.session_state.live_voice_reply_text = ""
             st.session_state.live_voice_server_error = ""
+            detected_language, language_changed = detect_live_language(
+                transcript, st.session_state.get("live_voice_language", st.session_state.language)
+            )
+            st.session_state.live_voice_language = detected_language
             st.session_state.chat_history.append({"role": "user", "content": transcript})
             try:
                 answer = ask_ai(
                     client, st.session_state.chat_history,
-                    st.session_state.language, st.session_state.user["name"]
+                    detected_language, st.session_state.user["name"]
                 )
                 st.session_state.chat_history.append({"role": "assistant", "content": answer})
                 st.session_state.last_reply = answer
