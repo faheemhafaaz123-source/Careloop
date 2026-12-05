@@ -905,6 +905,79 @@ def transcribe_audio_with_language(client, audio_bytes, mime_type):
     return language_key, transcript
 
 
+
+def understand_and_reply_audio(client, audio_bytes, mime_type, history, name):
+    """Detect, transcribe, and answer a voice turn in one Gemini request."""
+    if not audio_bytes:
+        raise ValueError("No microphone audio was received.")
+    if len(audio_bytes) > 12 * 1024 * 1024:
+        raise ValueError("That recording is too large. Please speak in shorter sentences.")
+
+    instructions = f"""You are Careloop, a friendly, thoughtful everyday AI companion.
+The user's name is {name}. Listen to the attached audio, identify the language actually spoken,
+transcribe it in that language and original writing system where possible, then answer the user's
+message in the same language. Do not translate the transcript. If the user mixes languages,
+reply naturally in the dominant language of the latest utterance. Use the conversation history
+for context. Be warm but honest, practical, concise, and age-appropriate. Do not claim to be a
+doctor, therapist, or emergency service. Do not diagnose. For urgent danger or serious symptoms,
+tell the user to contact local emergency services or a qualified professional. Do not invent facts.
+Return only valid JSON with exactly these keys: language (English language name), transcript
+(original-language transcription), and answer (your reply in the detected language)."""
+
+    contents = []
+    for item in history[-8:]:
+        role = "model" if item.get("role") == "assistant" else "user"
+        contents.append(types.Content(
+            role=role,
+            parts=[types.Part.from_text(text=str(item.get("content", "")))],
+        ))
+    contents.append(types.Content(
+        role="user",
+        parts=[
+            types.Part.from_text(text="Understand this spoken message and respond to it."),
+            types.Part.from_bytes(data=audio_bytes, mime_type=mime_type or "audio/webm"),
+        ],
+    ))
+    response = client.models.generate_content(
+        model=CHAT_MODEL,
+        contents=contents,
+        config=types.GenerateContentConfig(
+            system_instruction=instructions,
+            response_mime_type="application/json",
+            max_output_tokens=800,
+        ),
+    )
+    raw = (response.text or "").strip()
+    if not raw:
+        raise ValueError("Gemini returned an empty voice response. Please try again.")
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError:
+        match = re.search(r"\{.*\}", raw, re.S)
+        if not match:
+            raise ValueError("Gemini returned an unreadable voice response. Please try again.")
+        data = json.loads(match.group(0))
+    transcript = str(data.get("transcript", "")).strip()
+    language = str(data.get("language", "English")).strip()
+    answer = str(data.get("answer", "")).strip()
+    if not transcript or not answer:
+        raise ValueError("Gemini could not complete that voice turn. Please try again.")
+    aliases = {
+        "tamil": "Tamil", "kannada": "Kannada", "hindi": "Hindi",
+        "telugu": "Telugu", "malayalam": "Malayalam", "english": "English",
+        "bengali": "Bengali", "marathi": "Marathi", "gujarati": "Gujarati",
+        "punjabi": "Punjabi", "urdu": "Urdu", "arabic": "Arabic",
+        "spanish": "Spanish", "french": "French", "german": "German",
+        "japanese": "Japanese", "chinese": "Chinese (Simplified)",
+        "portuguese": "Portuguese", "russian": "Russian", "italian": "Italian",
+        "korean": "Korean", "thai": "Thai", "vietnamese": "Vietnamese",
+        "indonesian": "Indonesian", "nepali": "Nepali", "sinhala": "Sinhala",
+    }
+    language_key = next((key for key in SPEECH_LOCALES if key.casefold() == language.casefold()), None)
+    if language_key is None:
+        language_key = aliases.get(language.casefold(), language)
+    return language_key, transcript, answer
+
 def make_speech(client, text_to_speak):
     """Generate WAV audio with Gemini TTS using the Interactions API."""
     # Gemini's current TTS guide uses the Interactions API. The older
@@ -1088,15 +1161,15 @@ def live_voice_page(client):
             try:
                 audio_b64 = str(live_event.get("audio_b64", ""))
                 audio_bytes = base64.b64decode(audio_b64, validate=True)
-                detected_language, transcript = transcribe_audio_with_language(
-                    client, audio_bytes, str(live_event.get("mime_type", "audio/webm"))
+                detected_language, transcript, answer = understand_and_reply_audio(
+                    client,
+                    audio_bytes,
+                    str(live_event.get("mime_type", "audio/webm")),
+                    st.session_state.chat_history,
+                    st.session_state.user["name"],
                 )
                 st.session_state.live_voice_language = detected_language
                 st.session_state.chat_history.append({"role": "user", "content": transcript})
-                answer = ask_ai(
-                    client, st.session_state.chat_history,
-                    detected_language, st.session_state.user["name"]
-                )
                 st.session_state.chat_history.append({"role": "assistant", "content": answer})
                 st.session_state.last_reply = answer
                 st.session_state.live_voice_reply_text = answer
