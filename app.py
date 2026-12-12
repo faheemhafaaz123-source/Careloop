@@ -882,6 +882,130 @@ Make the visual clear, accurate, and appropriate. If the request is educational,
     return answer, image_bytes
 
 
+
+REMINDER_AGENT_TRIGGER = re.compile(
+    r"\b(remind|reminder|reminders|medicine|medication|tablet|pill|dose|upcoming reminders|my schedule)\b",
+    re.IGNORECASE,
+)
+
+
+def _parse_agent_json(raw_text):
+    """Parse a JSON-only Gemini response, tolerating fenced output defensively."""
+    raw = (raw_text or "").strip()
+    if not raw:
+        raise ValueError("The reminder assistant returned an empty response.")
+    try:
+        value = json.loads(raw)
+    except json.JSONDecodeError:
+        match = re.search(r"\{.*\}", raw, re.S)
+        if not match:
+            raise ValueError("I couldn't understand the reminder details. Please try again.")
+        value = json.loads(match.group(0))
+    if not isinstance(value, dict):
+        raise ValueError("The reminder assistant returned an invalid action.")
+    return value
+
+
+def reminder_agent(client, user_prompt, user_email, language):
+    """Plan a reminder action, then execute only a small allow-listed operation.
+
+    Returns a user-facing reply, or None when the message is not a reminder task.
+    The model never receives database credentials or unrestricted SQL access.
+    """
+    if not REMINDER_AGENT_TRIGGER.search(user_prompt or ""):
+        return None
+
+    now = datetime.now(ZoneInfo("Asia/Kolkata"))
+    instructions = f"""You are Careloop's reminder-planning agent. Current local date/time: {now.isoformat()} (Asia/Kolkata).
+The signed-in user asked: {user_prompt!r}
+The app interface language is {language!r}. Write the reply in the language used by the user where possible.
+Choose exactly one intent:
+- "create": user explicitly asks to schedule/create a reminder.
+- "list": user asks to see/check their existing reminders.
+- "other": not a reminder create/list request.
+Return ONLY JSON with keys: intent, title, date, time, repeat, reply.
+For create, date must be YYYY-MM-DD and time HH:MM in 24-hour format. Resolve relative dates such as tomorrow using the supplied current date. Do not guess a missing date or time: use empty string and ask the user for the missing detail in reply. Title must describe the reminder, without inventing a medicine name. repeat must be "Once" or "Every day"; use "Once" unless daily repetition is explicitly requested. Never give dosage or medical advice. Do not claim a reminder was saved; the application will do that only after validation.
+For list/other, leave date/time/title empty and provide a concise helpful reply. Do not invent reminder records."""
+
+    response = client.models.generate_content(
+        model=CHAT_MODEL,
+        contents=instructions,
+        config=types.GenerateContentConfig(
+            response_mime_type="application/json",
+            max_output_tokens=500,
+        ),
+    )
+    action = _parse_agent_json(response.text)
+    intent = str(action.get("intent", "other")).strip().lower()
+    reply = str(action.get("reply", "")).strip()
+
+    if intent == "other":
+        return None
+
+    if intent == "list":
+        with db() as conn:
+            rows = conn.execute(
+                """SELECT title, reminder_date, reminder_time, repeat_rule, status
+                   FROM reminders WHERE email=?
+                   ORDER BY reminder_date ASC, reminder_time ASC LIMIT 30""",
+                (user_email.strip().lower(),),
+            ).fetchall()
+        if not rows:
+            return reply or "You don't have any reminders saved yet."
+        lines = []
+        for title, due_date, due_time, repeat_rule, status in rows:
+            lines.append(
+                f"• {title} — {due_date} at {due_time or '09:00'} IST — "
+                f"{'daily' if repeat_rule == 'Every day' else 'once'} — {status or 'Pending'}"
+            )
+        heading = reply or "Here are your saved reminders:"
+        return heading + "\n\n" + "\n".join(lines)
+
+    if intent != "create":
+        return reply or "I can help create or list your reminders."
+
+    title = str(action.get("title", "")).strip()[:120]
+    date_text = str(action.get("date", "")).strip()
+    time_text = str(action.get("time", "")).strip()
+    repeat_rule = str(action.get("repeat", "Once")).strip()
+    if not title or not date_text or not time_text:
+        return reply or "Please tell me the reminder name, date and time so I can schedule it."
+    if repeat_rule not in ("Once", "Every day"):
+        repeat_rule = "Once"
+
+    try:
+        due_date = date.fromisoformat(date_text)
+        due_time = datetime.strptime(time_text, "%H:%M").time()
+    except ValueError:
+        return "I couldn't validate that date or time. Please give the date and time again."
+
+    scheduled = datetime.combine(due_date, due_time).replace(tzinfo=ZoneInfo("Asia/Kolkata"))
+    if scheduled <= now:
+        return "That time has already passed in India. Please choose a future date and time."
+
+    email = user_email.strip().lower()
+    created_at = now.isoformat()
+    with db() as conn:
+        cursor = conn.execute(
+            """INSERT INTO reminders
+               (email,title,reminder_date,created_at,reminder_time,repeat_rule,status,last_alert_key)
+               VALUES(?,?,?,?,?,?, 'Pending', NULL)""",
+            (email, title, due_date.isoformat(), created_at, due_time.strftime("%H:%M"), repeat_rule),
+        )
+        reminder_id = cursor.lastrowid
+
+    synced = sync_reminder_to_firestore(
+        email, reminder_id, title, due_date.isoformat(), created_at,
+        due_time.strftime("%H:%M"), repeat_rule, "Pending"
+    )
+    saved = (
+        f"Reminder saved: {title} on {due_date.isoformat()} at "
+        f"{due_time.strftime('%I:%M %p')} IST ({'every day' if repeat_rule == 'Every day' else 'once'})."
+    )
+    if not synced:
+        saved += " It is saved in Careloop, but Firebase sync failed; scheduled push notifications may not work until sync is restored."
+    return saved
+
 def transcribe_audio(client, audio_file):
     """Transcribe a Streamlit audio recording using Gemini audio understanding."""
     audio_bytes = audio_file.getvalue()
@@ -1236,6 +1360,7 @@ def live_voice_page(client):
 def companion_page(client):
     st.markdown("## 💬 " + tr("companion"))
     st.caption(tr("chat_caption"))
+    st.caption("🤖 Reminder Agent: ask Careloop to create a reminder or list your saved reminders in natural language.")
     if "chat_history" not in st.session_state:
         st.session_state.chat_history = []
 
@@ -1266,10 +1391,19 @@ def companion_page(client):
                         "image_bytes": image_bytes,
                     })
                 else:
-                    answer = ask_ai(
-                        client, st.session_state.chat_history,
-                        st.session_state.language, st.session_state.user["name"]
+                    # The reminder agent is called only for likely reminder tasks.
+                    # It can list or create reminders for the signed-in user only.
+                    agent_answer = reminder_agent(
+                        client, clean_prompt, st.session_state.user["email"],
+                        st.session_state.language
                     )
+                    if agent_answer is not None:
+                        answer = agent_answer
+                    else:
+                        answer = ask_ai(
+                            client, st.session_state.chat_history,
+                            st.session_state.language, st.session_state.user["name"]
+                        )
                     st.session_state.chat_history.append({"role": "assistant", "content": answer})
                 st.session_state.last_reply = answer
             except Exception as exc:
