@@ -916,6 +916,41 @@ def reminder_agent(client, user_prompt, user_email, language):
         return None
 
     now = datetime.now(ZoneInfo("Asia/Kolkata"))
+
+    # Listing is a deterministic database read. Do not make a Gemini request
+    # just to decide whether phrases such as "show me all my reminders" mean list.
+    normalized_prompt = re.sub(r"\s+", " ", (user_prompt or "").strip().lower())
+    list_patterns = (
+        r"\b(show|list|view|display|check|see)\b.*\b(reminder|reminders|medicine reminders|my schedule)\b",
+        r"\b(all|my|upcoming|saved)\s+(my\s+)?(reminder|reminders)\b",
+        r"\bwhat\s+(are|is)\s+my\s+reminders\b",
+    )
+    if any(re.search(pattern, normalized_prompt) for pattern in list_patterns):
+        with db() as conn:
+            rows = conn.execute(
+                """SELECT title, reminder_date, reminder_time, repeat_rule, status
+                   FROM reminders WHERE LOWER(email)=LOWER(?)
+                   ORDER BY reminder_date ASC, reminder_time ASC LIMIT 30""",
+                (user_email.strip(),),
+            ).fetchall()
+        if not rows:
+            return "You don't have any reminders saved yet."
+        lines = []
+        for title, due_date, due_time, repeat_rule, status in rows:
+            try:
+                display_date = date.fromisoformat(str(due_date)).strftime("%d %b %Y")
+            except (TypeError, ValueError):
+                display_date = str(due_date or "Date not set")
+            try:
+                display_time = datetime.strptime(str(due_time or "09:00"), "%H:%M").strftime("%I:%M %p")
+            except ValueError:
+                display_time = str(due_time or "Time not set")
+            lines.append(
+                f"• {title} — {display_date} at {display_time} IST — "
+                f"{'daily' if repeat_rule == 'Every day' else 'once'} — {status or 'Pending'}"
+            )
+        return "Here are your saved reminders:\n\n" + "\n".join(lines)
+
     instructions = f"""You are Careloop's reminder-planning agent. Current local date/time: {now.isoformat()} (Asia/Kolkata).
 The signed-in user asked: {user_prompt!r}
 The app interface language is {language!r}. Write the reply in the language used by the user where possible.
