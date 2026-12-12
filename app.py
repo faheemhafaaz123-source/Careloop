@@ -833,6 +833,55 @@ or a qualified professional. Do not invent facts. Never pretend to be human.
     return answer
 
 
+def is_image_generation_request(prompt):
+    """Detect clear requests to create or show an image without another AI call."""
+    text = (prompt or "").casefold().strip()
+    patterns = [
+        r"\b(show|make|create|generate|draw|paint|design|illustrate|render)\b.{0,70}\b(image|picture|photo|photograph|drawing|illustration|diagram|visual)\b",
+        r"\b(image|picture|photo|photograph|drawing|illustration|diagram)\b.{0,60}\b(of|for|showing)\b",
+        r"\b(show me|can you show|in picture|as a picture|in an image|visualise|visualize)\b",
+        r"\b(make|create|generate|draw|paint)\b.{0,50}\b(it|this|that)\b",
+        r"\bಚಿತ್ರ(ವನ್ನು|ವನ್ನ|)\b|\bபடம்\b|\bபடத்தை\b|\bतस्वीर\b|\bचित्र\b|\bಚಿತ್ರಿಸಿ\b|\bவரைய\b",
+    ]
+    return any(re.search(pattern, text) for pattern in patterns)
+
+
+def generate_chat_image(client, prompt, language, name):
+    """Generate one image for an explicit in-chat image request."""
+    image_prompt = f"""Create one high-quality image directly from this user's request.
+User: {name}
+Requested language for any brief accompanying text: {language}
+User's image request: {prompt}
+Make the visual clear, accurate, and appropriate. If the request is educational, prioritize correct structure and labels. Do not put long explanatory paragraphs inside the image. Return a short helpful text introduction along with the generated image."""
+    model_name = os.getenv("CARELOOP_IMAGE_MODEL", "gemini-2.5-flash-image")
+    response = client.models.generate_content(
+        model=model_name,
+        contents=image_prompt,
+        config=types.GenerateContentConfig(
+            response_modalities=["TEXT", "IMAGE"],
+            max_output_tokens=700,
+        ),
+    )
+    text_parts = []
+    image_bytes = None
+    candidates = getattr(response, "candidates", None) or []
+    if candidates and getattr(candidates[0], "content", None):
+        parts = candidates[0].content.parts or []
+    else:
+        parts = getattr(response, "parts", None) or []
+    for part in parts:
+        part_text = getattr(part, "text", None)
+        if part_text:
+            text_parts.append(part_text.strip())
+        inline = getattr(part, "inline_data", None)
+        if inline and getattr(inline, "data", None) and image_bytes is None:
+            image_bytes = inline.data
+    if not image_bytes:
+        raise ValueError("The image model did not return an image. Check image-model access and try again.")
+    answer = "\n\n".join(text_parts).strip() or "Here is the picture you requested."
+    return answer, image_bytes
+
+
 def transcribe_audio(client, audio_file):
     """Transcribe a Streamlit audio recording using Gemini audio understanding."""
     audio_bytes = audio_file.getvalue()
@@ -1195,20 +1244,33 @@ def companion_page(client):
     for item in st.session_state.chat_history:
         with st.chat_message(item["role"]):
             st.markdown(item["content"])
+            if item.get("image_bytes"):
+                st.image(item["image_bytes"], use_container_width=True)
 
     with st.form("chat_form", clear_on_submit=True):
         prompt = st.text_area(tr("message"), height=90, key="typed_prompt")
         sent = st.form_submit_button(tr("send"), use_container_width=True)
 
     if sent and prompt.strip():
-        st.session_state.chat_history.append({"role": "user", "content": prompt.strip()})
-        with st.spinner(tr("thinking")):
+        clean_prompt = prompt.strip()
+        st.session_state.chat_history.append({"role": "user", "content": clean_prompt})
+        with st.spinner("Careloop is creating your picture..." if is_image_generation_request(clean_prompt) else tr("thinking")):
             try:
-                answer = ask_ai(
-                    client, st.session_state.chat_history,
-                    st.session_state.language, st.session_state.user["name"]
-                )
-                st.session_state.chat_history.append({"role": "assistant", "content": answer})
+                if is_image_generation_request(clean_prompt):
+                    answer, image_bytes = generate_chat_image(
+                        client, clean_prompt, st.session_state.language,
+                        st.session_state.user["name"]
+                    )
+                    st.session_state.chat_history.append({
+                        "role": "assistant", "content": answer,
+                        "image_bytes": image_bytes,
+                    })
+                else:
+                    answer = ask_ai(
+                        client, st.session_state.chat_history,
+                        st.session_state.language, st.session_state.user["name"]
+                    )
+                    st.session_state.chat_history.append({"role": "assistant", "content": answer})
                 st.session_state.last_reply = answer
             except Exception as exc:
                 st.error(f"{tr('ai_error')}: {exc}")
