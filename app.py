@@ -847,37 +847,61 @@ def is_image_generation_request(prompt):
 
 
 def generate_chat_image(client, prompt, language, name):
-    """Generate one image for an explicit in-chat image request."""
-    image_prompt = f"""Create one high-quality image directly from this user's request.
+    """Generate an image in the AI Companion using Gemini's image model."""
+    image_prompt = f"""Generate exactly one image for this request. Do not answer with text only.
 User: {name}
 Requested language for any brief accompanying text: {language}
-User's image request: {prompt}
-Make the visual clear, accurate, and appropriate. If the request is educational, prioritize correct structure and labels. Do not put long explanatory paragraphs inside the image. Return a short helpful text introduction along with the generated image."""
-    model_name = os.getenv("CARELOOP_IMAGE_MODEL", "gemini-2.5-flash-image")
-    response = client.models.generate_content(
-        model=model_name,
-        contents=image_prompt,
-        config=types.GenerateContentConfig(
-            response_modalities=["TEXT", "IMAGE"],
-            max_output_tokens=700,
-        ),
-    )
+Image request: {prompt}
+Make the visual clear, accurate, and appropriate. For educational images, prioritize correct structure and labels. Avoid long paragraphs inside the image."""
+    # Gemini 3.1 Flash Lite Image is the current lower-cost image model.
+    # Override with CARELOOP_IMAGE_MODEL in the environment if required.
+    model_name = os.getenv("CARELOOP_IMAGE_MODEL", "gemini-3.1-flash-lite-image")
+    try:
+        response = client.models.generate_content(
+            model=model_name,
+            contents=image_prompt,
+            config=types.GenerateContentConfig(
+                response_modalities=["TEXT", "IMAGE"],
+            ),
+        )
+    except Exception as exc:
+        raise RuntimeError(
+            f"Gemini image request failed using {model_name}: {type(exc).__name__}: {exc}. "
+            "Check that this model is available to your Gemini API key and that image generation is enabled."
+        ) from exc
+
     text_parts = []
     image_bytes = None
     candidates = getattr(response, "candidates", None) or []
-    if candidates and getattr(candidates[0], "content", None):
-        parts = candidates[0].content.parts or []
-    else:
-        parts = getattr(response, "parts", None) or []
-    for part in parts:
+    all_parts = []
+    for candidate in candidates:
+        content = getattr(candidate, "content", None)
+        if content:
+            all_parts.extend(getattr(content, "parts", None) or [])
+    if not all_parts:
+        all_parts.extend(getattr(response, "parts", None) or [])
+
+    for part in all_parts:
         part_text = getattr(part, "text", None)
         if part_text:
             text_parts.append(part_text.strip())
         inline = getattr(part, "inline_data", None)
-        if inline and getattr(inline, "data", None) and image_bytes is None:
-            image_bytes = inline.data
+        data = getattr(inline, "data", None) if inline else None
+        if data and image_bytes is None:
+            image_bytes = data if isinstance(data, bytes) else base64.b64decode(data)
+
     if not image_bytes:
-        raise ValueError("The image model did not return an image. Check image-model access and try again.")
+        finish_reason = "unknown"
+        if candidates:
+            finish_reason = str(getattr(candidates[0], "finish_reason", "unknown"))
+        model_text = " ".join(text_parts).strip()
+        detail = f"Gemini returned no image (finish reason: {finish_reason})."
+        if model_text:
+            detail += f" Model response: {model_text[:500]}"
+        raise RuntimeError(
+            detail + " Check Gemini API image-model access, quota/billing, and the model name in Streamlit Secrets/environment."
+        )
+
     answer = "\n\n".join(text_parts).strip() or "Here is the picture you requested."
     return answer, image_bytes
 
@@ -1442,7 +1466,10 @@ def companion_page(client):
                     st.session_state.chat_history.append({"role": "assistant", "content": answer})
                 st.session_state.last_reply = answer
             except Exception as exc:
-                st.error(f"{tr('ai_error')}: {exc}")
+                error_message = f"I couldn't generate the image. {type(exc).__name__}: {exc}"
+                st.session_state.chat_history.append({"role": "assistant", "content": error_message})
+                st.session_state.last_reply = error_message
+                st.error(error_message)
         st.rerun()
 
     # Keep the original one-shot recording workflow available as a fallback.
