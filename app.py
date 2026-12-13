@@ -873,13 +873,14 @@ or a qualified professional. Do not invent facts. Never pretend to be human.
 
 
 def is_image_generation_request(prompt):
-    """Detect clear requests to create or show an image without another AI call."""
+    """Detect explicit image-generation requests; ordinary 'show me' queries stay in chat."""
     text = (prompt or "").casefold().strip()
     patterns = [
-        r"\b(show|make|create|generate|draw|paint|design|illustrate|render)\b.{0,70}\b(image|picture|photo|photograph|drawing|illustration|diagram|visual)\b",
+        # The request must explicitly mention a visual output.
+        r"\b(create|generate|draw|paint|design|illustrate|render|make)\b.{0,70}\b(image|picture|photo|photograph|drawing|illustration|diagram|visual)\b",
+        r"\b(show me|can you show me|display)\b.{0,35}\b(a|an|the)?\s*(image|picture|photo|photograph|drawing|illustration|diagram)\b",
         r"\b(image|picture|photo|photograph|drawing|illustration|diagram)\b.{0,60}\b(of|for|showing)\b",
-        r"\b(show me|can you show|in picture|as a picture|in an image|visualise|visualize)\b",
-        r"\b(make|create|generate|draw|paint)\b.{0,50}\b(it|this|that)\b",
+        r"\b(as a picture|in a picture|in an image|as an image|visualise|visualize)\b",
         r"\bಚಿತ್ರ(ವನ್ನು|ವನ್ನ|)\b|\bபடம்\b|\bபடத்தை\b|\bतस्वीर\b|\bचित्र\b|\bಚಿತ್ರಿಸಿ\b|\bவரைய\b",
     ]
     return any(re.search(pattern, text) for pattern in patterns)
