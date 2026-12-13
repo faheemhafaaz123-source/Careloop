@@ -1276,6 +1276,55 @@ local emergency services or a qualified professional. Do not invent facts."""
         raise ValueError("Groq returned an empty voice response. Please try again.")
     return language_key, transcript, answer
 
+
+def generate_live_voice_reply(transcript, language, history, name):
+    """Generate a live-voice answer with Groq token streaming.
+
+    Streamlit receives the completed text after this function returns. The browser
+    then speaks it with SpeechSynthesis. This keeps the Groq key on the server.
+    """
+    groq_client = get_groq_client()
+    if groq_client is None:
+        raise RuntimeError("GROQ_API_KEY is missing. Add it in Streamlit Cloud → Settings → Secrets.")
+
+    instructions = f"""You are Careloop, a friendly, thoughtful everyday AI companion.
+The user's name is {name}. Reply in {language}. If the user explicitly asks for another
+language, follow that request. Keep spoken answers concise, natural, and easy to understand.
+Avoid markdown tables, long lists, and symbols that sound awkward when read aloud.
+Be warm but honest, practical, and age-appropriate. Do not claim to be a doctor, therapist,
+or emergency service. Do not diagnose. For urgent danger or serious symptoms, advise contacting
+local emergency services or a qualified professional. Never invent facts."""
+
+    messages = [{"role": "system", "content": instructions}]
+    for item in history[-8:]:
+        role = "assistant" if item.get("role") == "assistant" else "user"
+        content = str(item.get("content", "")).strip()
+        if content:
+            messages.append({"role": role, "content": content})
+    messages.append({"role": "user", "content": transcript})
+
+    stream = groq_client.chat.completions.create(
+        model=GROQ_MODEL,
+        messages=messages,
+        max_completion_tokens=350,
+        temperature=0.5,
+        stream=True,
+    )
+    pieces = []
+    for chunk in stream:
+        choices = getattr(chunk, "choices", None) or []
+        if not choices:
+            continue
+        delta = getattr(choices[0], "delta", None)
+        token = getattr(delta, "content", None) if delta else None
+        if token:
+            pieces.append(token)
+    answer = "".join(pieces).strip()
+    if not answer:
+        raise ValueError("Groq returned an empty live-voice response. Please try again.")
+    return answer
+
+
 def make_speech(client, text_to_speak):
     """Generate WAV audio with Gemini TTS using the Interactions API."""
     # Gemini's current TTS guide uses the Interactions API. The older
@@ -1423,68 +1472,76 @@ def dashboard():
 
 
 def live_voice_page(client):
-    """Hands-free voice conversation with per-utterance language detection."""
+    """Fast multilingual live voice using browser speech recognition/synthesis and Groq."""
     st.markdown("## 🎧 Careloop Live Voice")
-    st.caption("Speak naturally in Tamil, Kannada, Hindi, English, or another supported language. Careloop detects the language from each recording and replies in that language.")
+    st.caption(
+        "Choose a language, tap Start, and speak. Your browser converts speech to text; "
+        "Groq generates the reply; your browser reads it aloud."
+    )
     if "chat_history" not in st.session_state:
         st.session_state.chat_history = []
+
     defaults = {
-        "live_voice_language": st.session_state.get("language", "English"),
-        "live_voice_reply_id": "", "live_voice_reply_text": "",
-        "live_voice_resume_token": "", "live_voice_server_error": "",
-        "live_voice_audio_id": "", "live_voice_audio_b64": "",
+        "live_voice_reply_id": "",
+        "live_voice_reply_text": "",
+        "live_voice_server_error": "",
+        "live_voice_last_event_id": "",
+        "live_voice_resume_token": "",
     }
     for key, value in defaults.items():
         if key not in st.session_state:
             st.session_state[key] = value
 
+    selected_language = st.session_state.get("language", "English")
+    speech_locale = SPEECH_LOCALES.get(selected_language, "en-IN")
+
     live_event = LIVE_VOICE_COMPONENT(
-        speech_lang=SPEECH_LOCALES.get(st.session_state.live_voice_language, "en-IN"),
+        speech_lang=speech_locale,
         reply_id=st.session_state.live_voice_reply_id,
         reply_text=st.session_state.live_voice_reply_text,
-        audio_id=st.session_state.live_voice_audio_id,
-        audio_b64=st.session_state.live_voice_audio_b64,
         resume_token=st.session_state.live_voice_resume_token,
         server_error=st.session_state.live_voice_server_error,
         key="careloop_live_voice_component",
         default=None,
     )
 
-    if isinstance(live_event, dict) and live_event.get("kind") == "audio":
-        event_id = str(live_event.get("id", ""))
-        if event_id and event_id != st.session_state.get("live_voice_last_event_id"):
+    if isinstance(live_event, dict) and live_event.get("kind") == "transcript":
+        event_id = str(live_event.get("id", "")).strip()
+        transcript = str(live_event.get("text", "")).strip()
+        # A browser-recognition result is interpreted in the selected app language.
+        # It is not independent Whisper language detection.
+        if event_id and event_id != st.session_state.live_voice_last_event_id and transcript:
             st.session_state.live_voice_last_event_id = event_id
             st.session_state.live_voice_reply_text = ""
             st.session_state.live_voice_server_error = ""
             try:
-                audio_b64 = str(live_event.get("audio_b64", ""))
-                audio_bytes = base64.b64decode(audio_b64, validate=True)
-                detected_language, transcript, answer = understand_and_reply_audio(
-                    client,
-                    audio_bytes,
-                    str(live_event.get("mime_type", "audio/webm")),
-                    st.session_state.chat_history,
-                    st.session_state.user["name"],
-                )
-                st.session_state.live_voice_language = detected_language
                 st.session_state.chat_history.append({"role": "user", "content": transcript})
+                answer = generate_live_voice_reply(
+                    transcript=transcript,
+                    language=selected_language,
+                    history=st.session_state.chat_history[:-1],
+                    name=st.session_state.user["name"],
+                )
                 st.session_state.chat_history.append({"role": "assistant", "content": answer})
                 st.session_state.last_reply = answer
                 st.session_state.live_voice_reply_text = answer
                 st.session_state.live_voice_reply_id = event_id
             except Exception as exc:
-                st.session_state.live_voice_server_error = (
-                    f"Careloop couldn't process that voice message: {type(exc).__name__}: {exc}"
-                )
+                error_text = f"Careloop couldn't process that voice message: {type(exc).__name__}: {exc}"
+                st.session_state.live_voice_server_error = error_text
+                st.session_state.chat_history.append({"role": "assistant", "content": error_text})
             st.session_state.live_voice_resume_token = event_id
             st.rerun()
+
+    elif isinstance(live_event, dict) and live_event.get("kind") == "error":
+        message = str(live_event.get("message", "Microphone recognition failed."))
+        st.session_state.live_voice_server_error = message
 
     st.markdown("---")
     st.markdown("### 💬 Conversation")
     for item in st.session_state.chat_history:
         with st.chat_message(item["role"]):
             st.markdown(item["content"])
-
 
 def companion_page(client):
     st.markdown("## 💬 " + tr("companion"))
