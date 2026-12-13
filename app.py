@@ -947,162 +947,200 @@ Make the visual clear, accurate, and appropriate. For educational images, priori
 
 
 REMINDER_AGENT_TRIGGER = re.compile(
-    r"\b(remind|reminder|reminders|medicine|medication|tablet|pill|dose|upcoming reminders|my schedule)\b",
+    r"\b(remind|reminder|reminders|medicine|medication|tablet|pill|dose|upcoming reminders|my schedule|snooze|mark.*taken)\b",
     re.IGNORECASE,
 )
 
 
-def _parse_agent_json(raw_text):
-    """Parse a JSON-only Gemini response, tolerating fenced output defensively."""
-    raw = (raw_text or "").strip()
-    if not raw:
-        raise ValueError("The reminder assistant returned an empty response.")
-    try:
-        value = json.loads(raw)
-    except json.JSONDecodeError:
-        match = re.search(r"\{.*\}", raw, re.S)
-        if not match:
-            raise ValueError("I couldn't understand the reminder details. Please try again.")
-        value = json.loads(match.group(0))
-    if not isinstance(value, dict):
-        raise ValueError("The reminder assistant returned an invalid action.")
-    return value
+def _reminder_rows_for_user(user_email, reminder_id=None):
+    """Fetch reminder rows only for the authenticated account."""
+    email = user_email.strip().lower()
+    with db() as conn:
+        if reminder_id is None:
+            rows = conn.execute(
+                """SELECT id,title,reminder_date,reminder_time,repeat_rule,status,
+                          last_taken_date,snooze_until,created_at,last_alert_key
+                   FROM reminders WHERE LOWER(email)=LOWER(?)
+                   ORDER BY reminder_date ASC, reminder_time ASC LIMIT 30""",
+                (email,),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                """SELECT id,title,reminder_date,reminder_time,repeat_rule,status,
+                          last_taken_date,snooze_until,created_at,last_alert_key
+                   FROM reminders WHERE id=? AND LOWER(email)=LOWER(?) LIMIT 1""",
+                (int(reminder_id), email),
+            ).fetchall()
+    return rows
+
+
+def _reminder_tool_definitions():
+    """OpenAI-compatible tool declarations for Groq; execution stays in this app."""
+    return [
+        {"type":"function","function":{"name":"list_reminders","description":"List reminders belonging to the signed-in user.","parameters":{"type":"object","properties":{},"additionalProperties":False}}},
+        {"type":"function","function":{"name":"create_reminder","description":"Create a reminder only when the user explicitly asks. Date must be YYYY-MM-DD and time HH:MM (24-hour India time).","parameters":{"type":"object","properties":{"title":{"type":"string"},"date":{"type":"string","description":"YYYY-MM-DD"},"time":{"type":"string","description":"HH:MM in 24-hour format"},"repeat":{"type":"string","enum":["Once","Every day"]}},"required":["title","date","time"],"additionalProperties":False}}},
+        {"type":"function","function":{"name":"edit_reminder","description":"Edit an existing reminder belonging to the signed-in user. List reminders first if its ID is unknown.","parameters":{"type":"object","properties":{"id":{"type":"integer"},"title":{"type":"string"},"date":{"type":"string","description":"YYYY-MM-DD"},"time":{"type":"string","description":"HH:MM in 24-hour format"},"repeat":{"type":"string","enum":["Once","Every day"]}},"required":["id"],"additionalProperties":False}}},
+        {"type":"function","function":{"name":"delete_reminder","description":"Delete an existing reminder only when the user clearly requests deletion. List reminders first if its ID is unknown.","parameters":{"type":"object","properties":{"id":{"type":"integer"}},"required":["id"],"additionalProperties":False}}},
+        {"type":"function","function":{"name":"mark_reminder_taken","description":"Mark a reminder as taken for the current day. List reminders first if its ID is unknown.","parameters":{"type":"object","properties":{"id":{"type":"integer"}},"required":["id"],"additionalProperties":False}}},
+        {"type":"function","function":{"name":"snooze_reminder","description":"Snooze a reminder for ten minutes. List reminders first if its ID is unknown.","parameters":{"type":"object","properties":{"id":{"type":"integer"}},"required":["id"],"additionalProperties":False}}},
+    ]
+
+
+def _execute_reminder_tool(tool_name, args, user_email):
+    """Strict allow-list dispatcher. Every read/write is scoped to user_email."""
+    if not isinstance(args, dict):
+        return {"ok":False,"message":"Invalid tool arguments."}
+    email = user_email.strip().lower()
+    now = datetime.now(ZoneInfo("Asia/Kolkata"))
+
+    if tool_name == "list_reminders":
+        rows = _reminder_rows_for_user(email)
+        items = [{"id":r[0],"title":r[1],"date":r[2],"time":r[3],"repeat":r[4],"status":r[5],"last_taken_date":r[6],"snooze_until":r[7]} for r in rows]
+        return {"ok":True,"reminders":items}
+
+    if tool_name == "create_reminder":
+        title = str(args.get("title", "")).strip()[:120]
+        date_text = str(args.get("date", "")).strip()
+        time_text = str(args.get("time", "")).strip()
+        repeat = str(args.get("repeat", "Once"))
+        if not title or repeat not in ("Once", "Every day"):
+            return {"ok":False,"message":"A title and valid repeat rule are required."}
+        try:
+            due_date = date.fromisoformat(date_text)
+            due_time = datetime.strptime(time_text, "%H:%M").time()
+        except ValueError:
+            return {"ok":False,"message":"Date or time is invalid. Use YYYY-MM-DD and HH:MM."}
+        scheduled = datetime.combine(due_date,due_time).replace(tzinfo=ZoneInfo("Asia/Kolkata"))
+        if scheduled <= now:
+            return {"ok":False,"message":"That date and time have already passed in India. Ask the user for a future time."}
+        created_at = now.isoformat()
+        with db() as conn:
+            cur = conn.execute("""INSERT INTO reminders
+                (email,title,reminder_date,created_at,reminder_time,repeat_rule,status,last_alert_key)
+                VALUES(?,?,?,?,?,?, 'Pending', NULL)""",
+                (email,title,due_date.isoformat(),created_at,due_time.strftime("%H:%M"),repeat))
+            rid = cur.lastrowid
+        synced = sync_reminder_to_firestore(email,rid,title,due_date.isoformat(),created_at,due_time.strftime("%H:%M"),repeat,"Pending")
+        return {"ok":True,"id":rid,"message":f"Reminder '{title}' saved for {due_date.isoformat()} at {due_time.strftime('%H:%M')} India time.","firebase_synced":synced}
+
+    if tool_name not in {"edit_reminder","delete_reminder","mark_reminder_taken","snooze_reminder"}:
+        return {"ok":False,"message":"This action is not allowed."}
+
+    rid = args.get("id")
+    if not isinstance(rid,int) or isinstance(rid,bool):
+        return {"ok":False,"message":"A valid reminder ID is required."}
+    rows = _reminder_rows_for_user(email,rid)
+    if not rows:
+        return {"ok":False,"message":"I couldn't find that reminder in your account."}
+    row = rows[0]
+    _, old_title, old_date, old_time, old_repeat, old_status, old_taken, old_snooze, created_at, old_alert = row
+
+    if tool_name == "delete_reminder":
+        with db() as conn:
+            conn.execute("DELETE FROM reminders WHERE id=? AND LOWER(email)=LOWER(?)",(rid,email))
+        synced = delete_reminder_from_firestore(email,rid)
+        return {"ok":True,"message":f"Deleted reminder '{old_title}'.","firebase_synced":synced}
+
+    if tool_name == "edit_reminder":
+        title = str(args.get("title",old_title)).strip()[:120]
+        date_text = str(args.get("date",old_date)).strip()
+        time_text = str(args.get("time",old_time or "09:00")).strip()
+        repeat = str(args.get("repeat",old_repeat or "Once"))
+        if not title or repeat not in ("Once","Every day"):
+            return {"ok":False,"message":"The title or repeat rule is invalid."}
+        try:
+            due_date = date.fromisoformat(date_text)
+            due_time = datetime.strptime(time_text,"%H:%M").time()
+        except ValueError:
+            return {"ok":False,"message":"Date or time is invalid. Use YYYY-MM-DD and HH:MM."}
+        scheduled = datetime.combine(due_date,due_time).replace(tzinfo=ZoneInfo("Asia/Kolkata"))
+        if scheduled <= now:
+            return {"ok":False,"message":"The updated date and time must be in the future."}
+        with db() as conn:
+            conn.execute("""UPDATE reminders SET title=?,reminder_date=?,reminder_time=?,repeat_rule=?,
+                status='Pending',snooze_until=NULL,last_alert_key=NULL
+                WHERE id=? AND LOWER(email)=LOWER(?)""",
+                (title,due_date.isoformat(),due_time.strftime("%H:%M"),repeat,rid,email))
+        synced = sync_reminder_to_firestore(email,rid,title,due_date.isoformat(),created_at,due_time.strftime("%H:%M"),repeat,"Pending",last_taken_date=old_taken,snooze_until=None,last_alert_key=None)
+        return {"ok":True,"message":f"Updated reminder '{title}'.","firebase_synced":synced}
+
+    if tool_name == "mark_reminder_taken":
+        today_text = now.date().isoformat()
+        daily = old_repeat == "Every day"
+        with db() as conn:
+            if daily:
+                conn.execute("UPDATE reminders SET last_taken_date=?,snooze_until=NULL WHERE id=? AND LOWER(email)=LOWER(?)",(today_text,rid,email))
+            else:
+                conn.execute("UPDATE reminders SET status='Taken',snooze_until=NULL WHERE id=? AND LOWER(email)=LOWER(?)",(rid,email))
+        synced = sync_reminder_to_firestore(email,rid,old_title,old_date,created_at,old_time,old_repeat,"Pending" if daily else "Taken",last_taken_date=today_text if daily else old_taken,snooze_until=None,last_alert_key=old_alert)
+        return {"ok":True,"message":f"Marked '{old_title}' as taken for today.","firebase_synced":synced}
+
+    if tool_name == "snooze_reminder":
+        until = (now+timedelta(minutes=10)).isoformat()
+        with db() as conn:
+            conn.execute("UPDATE reminders SET snooze_until=?,last_alert_key=NULL WHERE id=? AND LOWER(email)=LOWER(?)",(until,rid,email))
+        synced = sync_reminder_to_firestore(email,rid,old_title,old_date,created_at,old_time,old_repeat,old_status,last_taken_date=old_taken,snooze_until=until,last_alert_key=None)
+        return {"ok":True,"message":f"Snoozed '{old_title}' for 10 minutes.","firebase_synced":synced}
+
+    return {"ok":False,"message":"Action not supported."}
 
 
 def reminder_agent(client, user_prompt, user_email, language):
-    """Plan a reminder action, then execute only a small allow-listed operation.
-
-    Returns a user-facing reply, or None when the message is not a reminder task.
-    The model never receives database credentials or unrestricted SQL access.
-    """
+    """Groq function-calling reminder agent with app-side allow-list execution."""
     if not REMINDER_AGENT_TRIGGER.search(user_prompt or ""):
         return None
+    groq_client = get_groq_client()
+    if groq_client is None:
+        raise RuntimeError("GROQ_API_KEY is missing. Add it in Streamlit Cloud → Settings → Secrets.")
 
     now = datetime.now(ZoneInfo("Asia/Kolkata"))
-
-    # Listing is a deterministic database read. Do not make a Gemini request
-    # just to decide whether phrases such as "show me all my reminders" mean list.
-    normalized_prompt = re.sub(r"\s+", " ", (user_prompt or "").strip().lower())
-    list_patterns = (
-        r"\b(show|list|view|display|check|see)\b.*\b(reminder|reminders|medicine reminders|my schedule)\b",
-        r"\b(all|my|upcoming|saved)\s+(my\s+)?(reminder|reminders)\b",
-        r"\bwhat\s+(are|is)\s+my\s+reminders\b",
-    )
-    if any(re.search(pattern, normalized_prompt) for pattern in list_patterns):
-        with db() as conn:
-            rows = conn.execute(
-                """SELECT title, reminder_date, reminder_time, repeat_rule, status
-                   FROM reminders WHERE LOWER(email)=LOWER(?)
-                   ORDER BY reminder_date ASC, reminder_time ASC LIMIT 30""",
-                (user_email.strip(),),
-            ).fetchall()
-        if not rows:
-            return "You don't have any reminders saved yet."
-        lines = []
-        for title, due_date, due_time, repeat_rule, status in rows:
-            try:
-                display_date = date.fromisoformat(str(due_date)).strftime("%d %b %Y")
-            except (TypeError, ValueError):
-                display_date = str(due_date or "Date not set")
-            try:
-                display_time = datetime.strptime(str(due_time or "09:00"), "%H:%M").strftime("%I:%M %p")
-            except ValueError:
-                display_time = str(due_time or "Time not set")
-            lines.append(
-                f"• {title} — {display_date} at {display_time} IST — "
-                f"{'daily' if repeat_rule == 'Every day' else 'once'} — {status or 'Pending'}"
-            )
-        return "Here are your saved reminders:\n\n" + "\n".join(lines)
-
-    instructions = f"""You are Careloop's reminder-planning agent. Current local date/time: {now.isoformat()} (Asia/Kolkata).
-The signed-in user asked: {user_prompt!r}
-The app interface language is {language!r}. Write the reply in the language used by the user where possible.
-Choose exactly one intent:
-- "create": user explicitly asks to schedule/create a reminder.
-- "list": user asks to see/check their existing reminders.
-- "other": not a reminder create/list request.
-Return ONLY JSON with keys: intent, title, date, time, repeat, reply.
-For create, date must be YYYY-MM-DD and time HH:MM in 24-hour format. Resolve relative dates such as tomorrow using the supplied current date. Do not guess a missing date or time: use empty string and ask the user for the missing detail in reply. Title must describe the reminder, without inventing a medicine name. repeat must be "Once" or "Every day"; use "Once" unless daily repetition is explicitly requested. Never give dosage or medical advice. Do not claim a reminder was saved; the application will do that only after validation.
-For list/other, leave date/time/title empty and provide a concise helpful reply. Do not invent reminder records."""
-
-    response = client.models.generate_content(
-        model=CHAT_MODEL,
-        contents=instructions,
-        config=types.GenerateContentConfig(
-            response_mime_type="application/json",
-            max_output_tokens=500,
-        ),
-    )
-    action = _parse_agent_json(response.text)
-    intent = str(action.get("intent", "other")).strip().lower()
-    reply = str(action.get("reply", "")).strip()
-
-    if intent == "other":
-        return None
-
-    if intent == "list":
-        with db() as conn:
-            rows = conn.execute(
-                """SELECT title, reminder_date, reminder_time, repeat_rule, status
-                   FROM reminders WHERE email=?
-                   ORDER BY reminder_date ASC, reminder_time ASC LIMIT 30""",
-                (user_email.strip().lower(),),
-            ).fetchall()
-        if not rows:
-            return reply or "You don't have any reminders saved yet."
-        lines = []
-        for title, due_date, due_time, repeat_rule, status in rows:
-            lines.append(
-                f"• {title} — {due_date} at {due_time or '09:00'} IST — "
-                f"{'daily' if repeat_rule == 'Every day' else 'once'} — {status or 'Pending'}"
-            )
-        heading = reply or "Here are your saved reminders:"
-        return heading + "\n\n" + "\n".join(lines)
-
-    if intent != "create":
-        return reply or "I can help create or list your reminders."
-
-    title = str(action.get("title", "")).strip()[:120]
-    date_text = str(action.get("date", "")).strip()
-    time_text = str(action.get("time", "")).strip()
-    repeat_rule = str(action.get("repeat", "Once")).strip()
-    if not title or not date_text or not time_text:
-        return reply or "Please tell me the reminder name, date and time so I can schedule it."
-    if repeat_rule not in ("Once", "Every day"):
-        repeat_rule = "Once"
-
-    try:
-        due_date = date.fromisoformat(date_text)
-        due_time = datetime.strptime(time_text, "%H:%M").time()
-    except ValueError:
-        return "I couldn't validate that date or time. Please give the date and time again."
-
-    scheduled = datetime.combine(due_date, due_time).replace(tzinfo=ZoneInfo("Asia/Kolkata"))
-    if scheduled <= now:
-        return "That time has already passed in India. Please choose a future date and time."
-
-    email = user_email.strip().lower()
-    created_at = now.isoformat()
-    with db() as conn:
-        cursor = conn.execute(
-            """INSERT INTO reminders
-               (email,title,reminder_date,created_at,reminder_time,repeat_rule,status,last_alert_key)
-               VALUES(?,?,?,?,?,?, 'Pending', NULL)""",
-            (email, title, due_date.isoformat(), created_at, due_time.strftime("%H:%M"), repeat_rule),
+    system_prompt = f"""You are Careloop's reminder agent. Current India date/time: {now.isoformat()}.
+Reply in {language} when possible. The signed-in user is the only account you may manage.
+Use tools for actual reminder data/actions; never invent reminder IDs or records.
+For an unknown ID, call list_reminders first and identify the intended reminder. If several match, ask the user which one.
+Create only when the user explicitly requests a reminder. Required date and time must be clear; if missing, ask a follow-up and do not call create_reminder. Resolve relative dates from the current India date. Never guess a medicine name, dosage, or medical instruction.
+Only delete when the user clearly asks to delete. Never claim an action succeeded unless the tool result says ok=true. If firebase_synced is false, explain that the record was saved locally but push-notification sync may be affected.
+You may call one or more tools only when needed. For all other questions, respond normally without tools."""
+    messages = [
+        {"role":"system","content":system_prompt},
+        {"role":"user","content":str(user_prompt)},
+    ]
+    tools = _reminder_tool_definitions()
+    for _round in range(3):
+        response = groq_client.chat.completions.create(
+            model=GROQ_MODEL,
+            messages=messages,
+            tools=tools,
+            tool_choice="auto",
+            max_completion_tokens=1000,
+            temperature=0.2,
         )
-        reminder_id = cursor.lastrowid
-
-    synced = sync_reminder_to_firestore(
-        email, reminder_id, title, due_date.isoformat(), created_at,
-        due_time.strftime("%H:%M"), repeat_rule, "Pending"
+        message = response.choices[0].message
+        calls = getattr(message,"tool_calls",None) or []
+        if not calls:
+            return (message.content or "").strip() or "I couldn't prepare a response. Please try again."
+        messages.append({
+            "role":"assistant",
+            "content":message.content or "",
+            "tool_calls":[{"id":c.id,"type":"function","function":{"name":c.function.name,"arguments":c.function.arguments}} for c in calls],
+        })
+        for call in calls:
+            name = call.function.name
+            try:
+                args = json.loads(call.function.arguments or "{}")
+            except (TypeError, json.JSONDecodeError):
+                result = {"ok":False,"message":"The requested action had invalid arguments; no changes were made."}
+            else:
+                result = _execute_reminder_tool(name,args,user_email)
+            messages.append({"role":"tool","tool_call_id":call.id,"content":json.dumps(result,ensure_ascii=False)})
+    # Give the model one final chance to explain tool results without executing more actions.
+    final_response = groq_client.chat.completions.create(
+        model=GROQ_MODEL,
+        messages=messages,
+        max_completion_tokens=700,
+        temperature=0.2,
     )
-    saved = (
-        f"Reminder saved: {title} on {due_date.isoformat()} at "
-        f"{due_time.strftime('%I:%M %p')} IST ({'every day' if repeat_rule == 'Every day' else 'once'})."
-    )
-    if not synced:
-        saved += " It is saved in Careloop, but Firebase sync failed; scheduled push notifications may not work until sync is restored."
-    return saved
+    return (final_response.choices[0].message.content or "").strip() or "The reminder action was processed, but I couldn't prepare a summary. Please check your reminders page."
 
 def transcribe_audio(client, audio_file):
     """Transcribe a Streamlit audio recording using Gemini audio understanding."""
@@ -1489,8 +1527,8 @@ def companion_page(client):
                         "image_bytes": image_bytes,
                     })
                 else:
-                    # The reminder agent is called only for likely reminder tasks.
-                    # It can list or create reminders for the signed-in user only.
+                    # Groq selects allow-listed reminder tools; the app executes them
+                    # only against the signed-in user's own records.
                     agent_answer = reminder_agent(
                         client, clean_prompt, st.session_state.user["email"],
                         st.session_state.language
@@ -1505,7 +1543,7 @@ def companion_page(client):
                     st.session_state.chat_history.append({"role": "assistant", "content": answer})
                 st.session_state.last_reply = answer
             except Exception as exc:
-                error_message = f"I couldn't generate the image. {type(exc).__name__}: {exc}"
+                error_message = f"Careloop couldn't process that message. {type(exc).__name__}: {exc}"
                 st.session_state.chat_history.append({"role": "assistant", "content": error_message})
                 st.session_state.last_reply = error_message
                 st.error(error_message)
