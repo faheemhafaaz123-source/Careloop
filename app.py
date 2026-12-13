@@ -1213,61 +1213,28 @@ def transcribe_audio_with_language(client, audio_bytes, mime_type):
 
 
 def understand_and_reply_audio(client, audio_bytes, mime_type, history, name):
-    """Detect, transcribe, and answer a voice turn in one Gemini request."""
+    """Transcribe with Groq Whisper, detect each utterance's language, and reply in it."""
     if not audio_bytes:
         raise ValueError("No microphone audio was received.")
     if len(audio_bytes) > 12 * 1024 * 1024:
         raise ValueError("That recording is too large. Please speak in shorter sentences.")
 
-    instructions = f"""You are Careloop, a friendly, thoughtful everyday AI companion.
-The user's name is {name}. Listen to the attached audio, identify the language actually spoken,
-transcribe it in that language and original writing system where possible, then answer the user's
-message in the same language. Do not translate the transcript. If the user mixes languages,
-reply naturally in the dominant language of the latest utterance. Use the conversation history
-for context. Be warm but honest, practical, concise, and age-appropriate. Do not claim to be a
-doctor, therapist, or emergency service. Do not diagnose. For urgent danger or serious symptoms,
-tell the user to contact local emergency services or a qualified professional. Do not invent facts.
-Return only valid JSON with exactly these keys: language (English language name), transcript
-(original-language transcription), and answer (your reply in the detected language)."""
+    groq_client = get_groq_client()
+    if groq_client is None:
+        raise RuntimeError("GROQ_API_KEY is not configured. Add it in Streamlit Cloud → Settings → Secrets.")
 
-    contents = []
-    for item in history[-8:]:
-        role = "model" if item.get("role") == "assistant" else "user"
-        contents.append(types.Content(
-            role=role,
-            parts=[types.Part.from_text(text=str(item.get("content", "")))],
-        ))
-    contents.append(types.Content(
-        role="user",
-        parts=[
-            types.Part.from_text(text="Understand this spoken message and respond to it."),
-            types.Part.from_bytes(data=audio_bytes, mime_type=mime_type or "audio/webm"),
-        ],
-    ))
-    response = client.models.generate_content(
-        model=CHAT_MODEL,
-        contents=contents,
-        config=types.GenerateContentConfig(
-            system_instruction=instructions,
-            response_mime_type="application/json",
-            max_output_tokens=800,
-        ),
+    # Whisper returns both the transcript and detected language for this utterance.
+    transcription = groq_client.audio.transcriptions.create(
+        model=os.getenv("CARELOOP_GROQ_STT_MODEL", "whisper-large-v3-turbo"),
+        file=("careloop_voice.webm", audio_bytes, mime_type or "audio/webm"),
+        response_format="verbose_json",
+        temperature=0.0,
     )
-    raw = (response.text or "").strip()
-    if not raw:
-        raise ValueError("Gemini returned an empty voice response. Please try again.")
-    try:
-        data = json.loads(raw)
-    except json.JSONDecodeError:
-        match = re.search(r"\{.*\}", raw, re.S)
-        if not match:
-            raise ValueError("Gemini returned an unreadable voice response. Please try again.")
-        data = json.loads(match.group(0))
-    transcript = str(data.get("transcript", "")).strip()
-    language = str(data.get("language", "English")).strip()
-    answer = str(data.get("answer", "")).strip()
-    if not transcript or not answer:
-        raise ValueError("Gemini could not complete that voice turn. Please try again.")
+    transcript = str(getattr(transcription, "text", "") or "").strip()
+    detected = str(getattr(transcription, "language", "") or "English").strip()
+    if not transcript:
+        raise ValueError("Groq did not detect speech. Please try speaking a little more clearly.")
+
     aliases = {
         "tamil": "Tamil", "kannada": "Kannada", "hindi": "Hindi",
         "telugu": "Telugu", "malayalam": "Malayalam", "english": "English",
@@ -1279,9 +1246,34 @@ Return only valid JSON with exactly these keys: language (English language name)
         "korean": "Korean", "thai": "Thai", "vietnamese": "Vietnamese",
         "indonesian": "Indonesian", "nepali": "Nepali", "sinhala": "Sinhala",
     }
-    language_key = next((key for key in SPEECH_LOCALES if key.casefold() == language.casefold()), None)
+    language_key = next((key for key in SPEECH_LOCALES if key.casefold() == detected.casefold()), None)
     if language_key is None:
-        language_key = aliases.get(language.casefold(), language)
+        language_key = aliases.get(detected.casefold(), detected.title() if detected else "English")
+
+    instructions = f"""You are Careloop, a friendly, thoughtful everyday AI companion.
+The user's name is {name}. The latest spoken message was detected as {language_key}.
+Reply naturally in {language_key}, even if the app's language selector is set to another language.
+If the user clearly asks to use a different language, follow that request. If they mix languages,
+reply in the dominant language of this latest utterance. Use conversation history for context.
+Be warm, honest, practical, concise, and age-appropriate. Do not claim to be a doctor, therapist,
+or emergency service. Do not diagnose. For urgent danger or serious symptoms, advise contacting
+local emergency services or a qualified professional. Do not invent facts."""
+    chat_messages = [{"role": "system", "content": instructions}]
+    for item in history[-8:]:
+        role = "assistant" if item.get("role") == "assistant" else "user"
+        content = str(item.get("content", "")).strip()
+        if content:
+            chat_messages.append({"role": role, "content": content})
+    chat_messages.append({"role": "user", "content": transcript})
+    response = groq_client.chat.completions.create(
+        model=GROQ_MODEL,
+        messages=chat_messages,
+        max_completion_tokens=800,
+        temperature=0.6,
+    )
+    answer = (response.choices[0].message.content or "").strip()
+    if not answer:
+        raise ValueError("Groq returned an empty voice response. Please try again.")
     return language_key, transcript, answer
 
 def make_speech(client, text_to_speak):
