@@ -1596,35 +1596,40 @@ def companion_page(client):
         st.rerun()
 
 
-def generate_quiz_content_with_retry(client, prompt, max_attempts=4):
-    """Call Gemini for quiz JSON, retrying temporary overload/rate failures."""
-    delays = [2, 4, 8]
+def generate_quiz_content_with_retry(client, prompt, max_attempts=3):
+    """Generate quiz JSON with Groq; do not silently fall back to exhausted Gemini."""
+    groq_client = get_groq_client()
+    if groq_client is None:
+        raise RuntimeError("GROQ_API_KEY is not configured. Add it in Streamlit Settings → Secrets.")
+
+    last_error = None
     for attempt in range(max_attempts):
         try:
-            return client.models.generate_content(
-                model=CHAT_MODEL,
-                contents=prompt,
-                config=types.GenerateContentConfig(
-                    max_output_tokens=950,
-                    response_mime_type="application/json",
-                ),
+            response = groq_client.chat.completions.create(
+                model=GROQ_MODEL,
+                messages=[
+                    {"role": "system", "content": (
+                        "You create accurate multiple-choice quizzes. Return only valid JSON. "
+                        "Follow the requested question count exactly."
+                    )},
+                    {"role": "user", "content": prompt},
+                ],
+                response_format={"type": "json_object"},
+                max_completion_tokens=8192,
+                temperature=0.4,
             )
+            content = response.choices[0].message.content or ""
+            if not content.strip():
+                raise ValueError("Groq returned an empty quiz response.")
+            return content.strip()
         except Exception as exc:
+            last_error = exc
             message = str(exc).upper()
-            is_temporary = (
-                "503" in message
-                or "UNAVAILABLE" in message
-                or "429" in message
-                or "RESOURCE_EXHAUSTED" in message
-                or "500" in message
-                or "INTERNAL" in message
-            )
-            if not is_temporary or attempt >= max_attempts - 1:
+            retryable = any(code in message for code in ("429", "500", "502", "503", "504", "TIMEOUT"))
+            if not retryable or attempt == max_attempts - 1:
                 raise
-            wait_seconds = delays[min(attempt, len(delays) - 1)]
-            time.sleep(wait_seconds)
-
-    raise RuntimeError("Gemini could not generate the quiz after several attempts.")
+            time.sleep(2 * (attempt + 1))
+    raise RuntimeError(f"Groq could not generate the quiz: {last_error}")
 
 
 def quiz_page(client):
@@ -1632,60 +1637,54 @@ def quiz_page(client):
     topic = st.text_input(tr("quiz_topic"), placeholder=tr("quiz_topic_hint"))
     difficulty_labels = [tr("easy"), tr("medium"), tr("hard")]
     difficulty = st.selectbox(tr("difficulty"), difficulty_labels)
+    question_count = st.number_input(
+        "Number of questions", min_value=1, max_value=50, value=5, step=1,
+        help="Choose between 1 and 50 questions for this quiz."
+    )
     if st.button(tr("generate_quiz")):
         if not topic.strip():
             st.warning(tr("enter_topic"))
         else:
-            prompt = f"""Create exactly 5 useful multiple-choice questions.
+            count = int(question_count)
+            prompt = f"""Create exactly {count} useful multiple-choice questions.
 Topic: {topic}
 Difficulty: {difficulty}
 Language: {st.session_state.language}
 
-Return ONLY a valid JSON array. Each item must contain:
+Return ONLY a valid JSON object with one key, "questions", whose value is an array of exactly {count} items. Each item must contain:
 - "question": a concise question
 - "options": exactly 4 short, distinct answer strings
 - "answer": the zero-based integer index of the one correct option
 - "explanation": one short sentence explaining the answer
 
-Avoid long introductions and unnecessary detail. Check that every answer index is correct.
-Do not use Markdown fences or text outside the JSON array."""
+Avoid duplicate questions. Check that every answer index is correct. Do not use Markdown fences or text outside the JSON object."""
             with st.spinner(tr("creating_quiz")):
                 try:
-                    response = generate_quiz_content_with_retry(client, prompt)
-                    raw = (response.text or "").strip()
+                    raw = generate_quiz_content_with_retry(client, prompt)
                     raw = raw.removeprefix("```json").removeprefix("```").removesuffix("```").strip()
-                    # Gemini can occasionally add a trailing comma before } or ].
                     raw = re.sub(r",\s*([}\]])", r"\1", raw)
-                    quiz_data = json.loads(raw)
-                    if not isinstance(quiz_data, list) or len(quiz_data) != 5:
-                        raise ValueError("The AI did not return exactly five questions.")
+                    parsed = json.loads(raw)
+                    quiz_data = parsed.get("questions") if isinstance(parsed, dict) else parsed
+                    if not isinstance(quiz_data, list) or len(quiz_data) != count:
+                        actual = len(quiz_data) if isinstance(quiz_data, list) else 0
+                        raise ValueError(f"Groq returned {actual} questions; {count} were requested. Please try again.")
                     for item in quiz_data:
                         if (
                             not isinstance(item, dict)
                             or not isinstance(item.get("question"), str)
                             or not isinstance(item.get("options"), list)
                             or len(item["options"]) != 4
+                            or not all(isinstance(option, str) and option.strip() for option in item["options"])
                             or not isinstance(item.get("answer"), int)
+                            or isinstance(item.get("answer"), bool)
                             or item["answer"] not in range(4)
                             or not isinstance(item.get("explanation"), str)
                         ):
-                            raise ValueError("The quiz response had an invalid question format.")
+                            raise ValueError("The quiz response had an invalid question format. Please generate it again.")
                     st.session_state.quiz = quiz_data
                     st.session_state.quiz_topic = topic
                 except Exception as exc:
-                    error_text = str(exc)
-                    if "503" in error_text or "UNAVAILABLE" in error_text.upper():
-                        st.error(
-                            "Gemini is temporarily busy. Careloop retried automatically, "
-                            "but the service is still unavailable. Please try again in a minute."
-                        )
-                    elif "429" in error_text or "RESOURCE_EXHAUSTED" in error_text.upper():
-                        st.error(
-                            "Gemini's request quota is temporarily exhausted. "
-                            "Please wait before generating another quiz."
-                        )
-                    else:
-                        st.error(f"{tr('quiz_error')}: {exc}")
+                    st.error(f"{tr('quiz_error')}: {exc}")
 
     if st.session_state.get("quiz"):
         st.markdown(f"### {st.session_state.get('quiz_topic', tr('quiz'))}")
