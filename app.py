@@ -1166,17 +1166,33 @@ Make the visual clear, accurate, and appropriate. For educational images, priori
     return answer, image_bytes
 
 
-def generate_cloudflare_image(prompt, language="English", name=""):
-    """Generate one image with Cloudflare Workers AI; returns raw image bytes."""
-    secrets_read_error = None
+def _read_cloudflare_credentials():
+    """Read Cloudflare credentials from either top-level or [cloudflare] Streamlit Secrets."""
+    account_id = ""
+    api_token = ""
+    read_error = None
     try:
+        # Preferred layout: top-level keys.
         account_id = st.secrets.get("CLOUDFLARE_ACCOUNT_ID", "")
         api_token = st.secrets.get("CLOUDFLARE_API_TOKEN", "")
+
+        # Also support a TOML [cloudflare] section, with either full or short key names.
+        section = st.secrets.get("cloudflare", {})
+        if section:
+            account_id = account_id or section.get("CLOUDFLARE_ACCOUNT_ID", "") or section.get("account_id", "") or section.get("ACCOUNT_ID", "")
+            api_token = api_token or section.get("CLOUDFLARE_API_TOKEN", "") or section.get("api_token", "") or section.get("API_TOKEN", "")
     except Exception as exc:
-        account_id, api_token = "", ""
-        secrets_read_error = f"Streamlit Secrets could not be read ({type(exc).__name__})."
+        read_error = f"Streamlit Secrets read failed ({type(exc).__name__})."
+
+    # Environment variables are a supported fallback for local deployments.
     account_id = account_id or os.getenv("CLOUDFLARE_ACCOUNT_ID", "")
     api_token = api_token or os.getenv("CLOUDFLARE_API_TOKEN", "")
+    return str(account_id).strip(), str(api_token).strip(), read_error
+
+
+def generate_cloudflare_image(prompt, language="English", name=""):
+    """Generate one image with Cloudflare Workers AI; returns raw image bytes."""
+    account_id, api_token, secrets_read_error = _read_cloudflare_credentials()
     if not account_id or not api_token:
         missing = []
         if not account_id:
