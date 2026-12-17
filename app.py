@@ -1168,15 +1168,26 @@ Make the visual clear, accurate, and appropriate. For educational images, priori
 
 def generate_cloudflare_image(prompt, language="English", name=""):
     """Generate one image with Cloudflare Workers AI; returns raw image bytes."""
+    secrets_read_error = None
     try:
         account_id = st.secrets.get("CLOUDFLARE_ACCOUNT_ID", "")
         api_token = st.secrets.get("CLOUDFLARE_API_TOKEN", "")
-    except Exception:
+    except Exception as exc:
         account_id, api_token = "", ""
+        secrets_read_error = f"Streamlit Secrets could not be read ({type(exc).__name__})."
     account_id = account_id or os.getenv("CLOUDFLARE_ACCOUNT_ID", "")
     api_token = api_token or os.getenv("CLOUDFLARE_API_TOKEN", "")
     if not account_id or not api_token:
-        raise RuntimeError("Cloudflare credentials are missing. Add CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN to Streamlit Secrets.")
+        missing = []
+        if not account_id:
+            missing.append("CLOUDFLARE_ACCOUNT_ID")
+        if not api_token:
+            missing.append("CLOUDFLARE_API_TOKEN")
+        detail = f"Missing key(s): {', '.join(missing)}. "
+        if secrets_read_error:
+            detail += secrets_read_error + " "
+        detail += "Check that the secrets are saved in this exact Streamlit app and deployed environment. Values are not displayed."
+        raise RuntimeError(detail)
 
     image_prompt = (
         f"Create one clear, high-quality image. User request: {prompt}. "
@@ -1417,14 +1428,20 @@ services or a qualified professional."""
     messages.append({"role": "user", "content": str(user_prompt).strip()})
 
     tool_specs = _reminder_tool_definitions()
-    # Bounded tool loop prevents runaway calls. Every action is dispatched through the allow-list.
+    # Explicit image requests must invoke the image tool, not receive a text-only description.
+    # Force it only on the first round; reminder and ordinary chat requests retain auto-routing.
+    explicit_image_request = is_image_generation_request(user_prompt)
     max_tool_rounds = 4
     for round_index in range(max_tool_rounds):
+        selected_tool_choice = (
+            {"type": "function", "function": {"name": "generate_image"}}
+            if explicit_image_request and round_index == 0 else "auto"
+        )
         response = groq_client.chat.completions.create(
             model=GROQ_MODEL,
             messages=messages,
             tools=tool_specs,
-            tool_choice="auto",
+            tool_choice=selected_tool_choice,
             max_completion_tokens=700 if voice_mode else 1000,
             temperature=0.2,
         )
@@ -1453,15 +1470,20 @@ services or a qualified professional."""
                     raise ValueError("Tool arguments must be a JSON object.")
                 if tool_name == "generate_image":
                     image_bytes = generate_cloudflare_image(
-                        arguments.get("prompt", user_prompt), language=language, name=name
+                        arguments.get("prompt") or user_prompt, language=language, name=name
                     )
                     st.session_state["agent_generated_image_bytes"] = image_bytes
-                    result = {"ok": True, "message": "Image generated successfully and attached to the current conversation. Tell the user the image is ready; do not claim details that are not visible."}
+                    # Return immediately: do not let the model substitute a description for the image.
+                    return "Your image has been generated and attached below."
                 else:
                     result = _execute_reminder_tool(tool_name, arguments, user_email)
             except (TypeError, ValueError, json.JSONDecodeError) as exc:
+                if tool_name == "generate_image":
+                    raise RuntimeError(f"Image request could not be processed: {exc}") from exc
                 result = {"ok": False, "message": f"Invalid tool arguments; no action was taken ({exc})."}
             except Exception as exc:
+                if tool_name == "generate_image":
+                    raise
                 result = {"ok": False, "message": f"Tool execution failed: {type(exc).__name__}: {exc}"}
             messages.append({
                 "role": "tool", "tool_call_id": call.id,
