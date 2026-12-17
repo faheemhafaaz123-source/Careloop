@@ -1167,32 +1167,80 @@ Make the visual clear, accurate, and appropriate. For educational images, priori
 
 
 def _read_cloudflare_credentials():
-    """Read Cloudflare credentials from either top-level or [cloudflare] Streamlit Secrets."""
+    """Read Cloudflare credentials from top-level or nested Streamlit Secrets safely."""
     account_id = ""
     api_token = ""
     read_error = None
+    found = {"account_source": None, "token_source": None}
+
+    def lookup(mapping, aliases):
+        if not hasattr(mapping, "items"):
+            return "", None
+        normalized = {str(key).strip().casefold(): value for key, value in mapping.items()}
+        for alias in aliases:
+            value = normalized.get(alias.casefold())
+            if value is not None and str(value).strip():
+                return str(value).strip(), alias
+        return "", None
+
     try:
-        # Preferred layout: top-level keys.
-        account_id = st.secrets.get("CLOUDFLARE_ACCOUNT_ID", "")
-        api_token = st.secrets.get("CLOUDFLARE_API_TOKEN", "")
+        # Convert the top-level Secrets mapping to a plain dict for consistent lookup.
+        root = dict(st.secrets)
+        account_id, account_key = lookup(root, ("CLOUDFLARE_ACCOUNT_ID",))
+        api_token, token_key = lookup(root, ("CLOUDFLARE_API_TOKEN",))
+        if account_key:
+            found["account_source"] = "top-level"
+        if token_key:
+            found["token_source"] = "top-level"
 
-        # Also support a TOML [cloudflare] section, with either full or short key names.
-        section = st.secrets.get("cloudflare", {})
-        if section:
-            account_id = account_id or section.get("CLOUDFLARE_ACCOUNT_ID", "") or section.get("account_id", "") or section.get("ACCOUNT_ID", "")
-            api_token = api_token or section.get("CLOUDFLARE_API_TOKEN", "") or section.get("api_token", "") or section.get("API_TOKEN", "")
+        # Accept [cloudflare], [Cloudflare], and case variations in key names.
+        section = None
+        for key, value in root.items():
+            if str(key).strip().casefold() == "cloudflare":
+                section = value
+                break
+        if section is not None:
+            nested_account, nested_account_key = lookup(
+                section, ("CLOUDFLARE_ACCOUNT_ID", "account_id", "ACCOUNT_ID")
+            )
+            nested_token, nested_token_key = lookup(
+                section, ("CLOUDFLARE_API_TOKEN", "api_token", "API_TOKEN")
+            )
+            if not account_id and nested_account:
+                account_id = nested_account
+                found["account_source"] = "[cloudflare]"
+            if not api_token and nested_token:
+                api_token = nested_token
+                found["token_source"] = "[cloudflare]"
     except Exception as exc:
-        read_error = f"Streamlit Secrets read failed ({type(exc).__name__})."
+        read_error = f"Streamlit Secrets read failed ({type(exc).__name__}: {str(exc)[:240]})."
 
-    # Environment variables are a supported fallback for local deployments.
-    account_id = account_id or os.getenv("CLOUDFLARE_ACCOUNT_ID", "")
-    api_token = api_token or os.getenv("CLOUDFLARE_API_TOKEN", "")
-    return str(account_id).strip(), str(api_token).strip(), read_error
+    # Environment variables are supported for local deployments.
+    if not account_id:
+        account_id = os.getenv("CLOUDFLARE_ACCOUNT_ID", "").strip()
+        if account_id:
+            found["account_source"] = "environment"
+    if not api_token:
+        api_token = os.getenv("CLOUDFLARE_API_TOKEN", "").strip()
+        if api_token:
+            found["token_source"] = "environment"
+
+    found["account_id_found"] = bool(account_id)
+    found["api_token_found"] = bool(api_token)
+    return account_id, api_token, read_error, found
+
+
+def cloudflare_secret_diagnostic():
+    """Return credential presence/source only; never return secret values."""
+    account_id, api_token, read_error, found = _read_cloudflare_credentials()
+    result = dict(found)
+    result["secrets_read_error"] = read_error
+    return result
 
 
 def generate_cloudflare_image(prompt, language="English", name=""):
     """Generate one image with Cloudflare Workers AI; returns raw image bytes."""
-    account_id, api_token, secrets_read_error = _read_cloudflare_credentials()
+    account_id, api_token, secrets_read_error, credential_sources = _read_cloudflare_credentials()
     if not account_id or not api_token:
         missing = []
         if not account_id:
@@ -1202,7 +1250,7 @@ def generate_cloudflare_image(prompt, language="English", name=""):
         detail = f"Missing key(s): {', '.join(missing)}. "
         if secrets_read_error:
             detail += secrets_read_error + " "
-        detail += "Check that the secrets are saved in this exact Streamlit app and deployed environment. Values are not displayed."
+        detail += f"Credential lookup diagnostics: {credential_sources}. Check this app’s deployed Secrets configuration. Secret values are never displayed."
         raise RuntimeError(detail)
 
     image_prompt = (
@@ -1940,6 +1988,8 @@ def companion_page(client):
     st.caption("🤖 Agent Brain: plans each request, uses available reminder tools when needed, checks their results, and replies honestly.")
     initialize_chat_session()
     render_chat_history_controls("text")
+    with st.expander("Cloudflare configuration diagnostics (safe — no credentials shown)"):
+        st.json(cloudflare_secret_diagnostic())
     if st.session_state.get("chat_storage_error"):
         st.error("Chat history could not connect to Firestore. Messages will not be saved until Firebase is fixed.")
 
