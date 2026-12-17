@@ -11,6 +11,8 @@ from zoneinfo import ZoneInfo
 from io import BytesIO
 import wave
 import time
+import urllib.request
+import urllib.error
 
 import streamlit as st
 import streamlit.components.v1 as components
@@ -1164,6 +1166,52 @@ Make the visual clear, accurate, and appropriate. For educational images, priori
     return answer, image_bytes
 
 
+def generate_cloudflare_image(prompt, language="English", name=""):
+    """Generate one image with Cloudflare Workers AI; returns raw image bytes."""
+    try:
+        account_id = st.secrets.get("CLOUDFLARE_ACCOUNT_ID", "")
+        api_token = st.secrets.get("CLOUDFLARE_API_TOKEN", "")
+    except Exception:
+        account_id, api_token = "", ""
+    account_id = account_id or os.getenv("CLOUDFLARE_ACCOUNT_ID", "")
+    api_token = api_token or os.getenv("CLOUDFLARE_API_TOKEN", "")
+    if not account_id or not api_token:
+        raise RuntimeError("Cloudflare credentials are missing. Add CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN to Streamlit Secrets.")
+
+    image_prompt = (
+        f"Create one clear, high-quality image. User request: {prompt}. "
+        f"Make it appropriate and visually accurate. For educational diagrams, prioritize correct structure "
+        f"and avoid long text labels. User display name: {name}. App language: {language}."
+    )[:2048]
+    model = "@cf/black-forest-labs/flux-1-schnell"
+    url = f"https://api.cloudflare.com/client/v4/accounts/{account_id}/ai/run/{model}"
+    payload = json.dumps({"prompt": image_prompt, "steps": 4}).encode("utf-8")
+    request = urllib.request.Request(
+        url, data=payload, method="POST",
+        headers={"Authorization": f"Bearer {api_token}", "Content-Type": "application/json"},
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=120) as response:
+            result = json.loads(response.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode("utf-8", errors="replace")[:1200]
+        if exc.code == 429:
+            raise RuntimeError("Cloudflare Workers AI returned 429. The daily free Neuron allowance may be exhausted, or capacity may be temporarily unavailable. Try later.") from exc
+        if exc.code in (401, 403):
+            raise RuntimeError("Cloudflare rejected the API token. Check its Workers AI Read and Edit permissions and the Account ID in Streamlit Secrets.") from exc
+        raise RuntimeError(f"Cloudflare image generation failed (HTTP {exc.code}): {detail}") from exc
+    except Exception as exc:
+        raise RuntimeError(f"Cloudflare image request failed: {type(exc).__name__}: {exc}") from exc
+
+    encoded = result.get("result", {}).get("image") if isinstance(result, dict) else None
+    if not encoded:
+        raise RuntimeError(f"Cloudflare returned no image. Response: {str(result)[:1000]}")
+    try:
+        return base64.b64decode(encoded)
+    except Exception as exc:
+        raise RuntimeError("Cloudflare returned image data that could not be decoded.") from exc
+
+
 
 REMINDER_AGENT_TRIGGER = re.compile(
     r"\b(remind|reminder|reminders|medicine|medication|tablet|pill|dose|upcoming reminders|my schedule|snooze|mark.*taken)\b",
@@ -1202,6 +1250,7 @@ def _reminder_tool_definitions():
         {"type":"function","function":{"name":"delete_reminder","description":"Delete an existing reminder only when the user clearly requests deletion. List reminders first if its ID is unknown.","parameters":{"type":"object","properties":{"id":{"type":"integer"}},"required":["id"],"additionalProperties":False}}},
         {"type":"function","function":{"name":"mark_reminder_taken","description":"Mark a reminder as taken for the current day. List reminders first if its ID is unknown.","parameters":{"type":"object","properties":{"id":{"type":"integer"}},"required":["id"],"additionalProperties":False}}},
         {"type":"function","function":{"name":"snooze_reminder","description":"Snooze a reminder for ten minutes. List reminders first if its ID is unknown.","parameters":{"type":"object","properties":{"id":{"type":"integer"}},"required":["id"],"additionalProperties":False}}},
+        {"type":"function","function":{"name":"generate_image","description":"Generate an image only when the user explicitly asks to create, draw, design, or generate a picture, image, photo, illustration, or diagram. This tool uses Cloudflare Workers AI. Do not use for requests to find existing images.","parameters":{"type":"object","properties":{"prompt":{"type":"string","description":"Detailed visual description based on the user's request."}},"required":["prompt"],"additionalProperties":False}}},
     ]
 
 
@@ -1343,7 +1392,7 @@ execute only the tools that are genuinely required, inspect their results, and t
 answer. Current India date/time: {now.isoformat()}. User display name: {name or 'there'}.
 {voice_instruction}
 
-AVAILABLE TOOLS: the reminder tools below are real actions against the signed-in user's own account.
+AVAILABLE TOOLS: reminder tools operate only on the signed-in user's account. The generate_image tool creates an image using Cloudflare Workers AI; call it only for explicit image-generation requests.
 Use them when relevant. Never invent reminder IDs or claim a tool ran when it did not. Resolve relative
 calendar dates using the current India date. If a reminder's date or time is unclear, ask a question
 instead of guessing. Never guess medicine names, doses, or medical instructions. Only create a reminder
@@ -1402,7 +1451,14 @@ services or a qualified professional."""
                 arguments = json.loads(call.function.arguments or "{}")
                 if not isinstance(arguments, dict):
                     raise ValueError("Tool arguments must be a JSON object.")
-                result = _execute_reminder_tool(tool_name, arguments, user_email)
+                if tool_name == "generate_image":
+                    image_bytes = generate_cloudflare_image(
+                        arguments.get("prompt", user_prompt), language=language, name=name
+                    )
+                    st.session_state["agent_generated_image_bytes"] = image_bytes
+                    result = {"ok": True, "message": "Image generated successfully and attached to the current conversation. Tell the user the image is ready; do not claim details that are not visible."}
+                else:
+                    result = _execute_reminder_tool(tool_name, arguments, user_email)
             except (TypeError, ValueError, json.JSONDecodeError) as exc:
                 result = {"ok": False, "message": f"Invalid tool arguments; no action was taken ({exc})."}
             except Exception as exc:
@@ -1805,6 +1861,7 @@ def live_voice_page(client):
             try:
                 add_chat_message("user", transcript)
                 detected_language = detect_text_language(transcript, selected_language)
+                st.session_state["agent_generated_image_bytes"] = None
                 answer = careloop_agent(
                     client=client,
                     user_prompt=transcript,
@@ -1814,7 +1871,8 @@ def live_voice_page(client):
                     history=st.session_state.chat_history[:-1],
                     voice_mode=True,
                 )
-                add_chat_message("assistant", answer)
+                generated_image = st.session_state.pop("agent_generated_image_bytes", None)
+                add_chat_message("assistant", answer, image_bytes=generated_image)
                 st.session_state.last_reply = answer
                 st.session_state.live_voice_reply_text = answer
                 st.session_state.live_voice_reply_id = event_id
@@ -1835,6 +1893,8 @@ def live_voice_page(client):
     for item in st.session_state.chat_history:
         with st.chat_message(item["role"]):
             st.markdown(item["content"])
+            if item.get("image_bytes"):
+                st.image(item["image_bytes"], use_container_width=True)
 
 def companion_page(client):
     st.markdown("## 💬 " + tr("companion"))
@@ -1865,23 +1925,18 @@ def companion_page(client):
         add_chat_message("user", clean_prompt)
         with st.spinner("Careloop is creating your picture..." if is_image_generation_request(clean_prompt) else tr("thinking")):
             try:
-                if is_image_generation_request(clean_prompt):
-                    answer, image_bytes = generate_chat_image(
-                        client, clean_prompt, st.session_state.language,
-                        st.session_state.user["name"]
-                    )
-                    add_chat_message("assistant", answer, image_bytes=image_bytes)
-                else:
-                    answer = careloop_agent(
-                        client=client,
-                        user_prompt=clean_prompt,
-                        user_email=st.session_state.user["email"],
-                        language=st.session_state.language,
-                        name=st.session_state.user["name"],
-                        history=st.session_state.chat_history[:-1],
-                        voice_mode=False,
-                    )
-                    add_chat_message("assistant", answer)
+                st.session_state["agent_generated_image_bytes"] = None
+                answer = careloop_agent(
+                    client=client,
+                    user_prompt=clean_prompt,
+                    user_email=st.session_state.user["email"],
+                    language=st.session_state.language,
+                    name=st.session_state.user["name"],
+                    history=st.session_state.chat_history[:-1],
+                    voice_mode=False,
+                )
+                generated_image = st.session_state.pop("agent_generated_image_bytes", None)
+                add_chat_message("assistant", answer, image_bytes=generated_image)
                 st.session_state.last_reply = answer
             except Exception as exc:
                 error_message = f"Careloop couldn't process that message. {type(exc).__name__}: {exc}"
@@ -1902,6 +1957,7 @@ def companion_page(client):
                         st.warning(tr("no_speech"))
                     else:
                         add_chat_message("user", transcript)
+                        st.session_state["agent_generated_image_bytes"] = None
                         answer = careloop_agent(
                             client=client,
                             user_prompt=transcript,
@@ -1911,7 +1967,8 @@ def companion_page(client):
                             history=st.session_state.chat_history[:-1],
                             voice_mode=True,
                         )
-                        add_chat_message("assistant", answer)
+                        generated_image = st.session_state.pop("agent_generated_image_bytes", None)
+                        add_chat_message("assistant", answer, image_bytes=generated_image)
                         st.session_state.last_reply = answer
                         st.session_state.voice_transcript = transcript
                         st.rerun()
