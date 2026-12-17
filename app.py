@@ -43,6 +43,55 @@ LIVE_VOICE_COMPONENT = components.declare_component(
     "careloop_live_voice", path=os.path.join(BASE_DIR, "careloop_live_voice", "frontend")
 )
 
+# Self-contained browser camera component with front/rear switching. The HTML
+# is created locally so this remains a single-file Streamlit deployment.
+CAMERA_COMPONENT_DIR = os.path.join(BASE_DIR, "careloop_camera_component")
+os.makedirs(CAMERA_COMPONENT_DIR, exist_ok=True)
+_CAMERA_COMPONENT_HTML = r'''<!doctype html>
+<html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+*{box-sizing:border-box}body{margin:0;font-family:system-ui,-apple-system,sans-serif;color:var(--text,#222)}
+.wrap{display:flex;flex-direction:column;gap:10px}.preview{width:100%;max-height:420px;object-fit:cover;background:#111;border-radius:14px;aspect-ratio:4/3}
+.controls{display:flex;gap:8px;flex-wrap:wrap}.btn{border:0;border-radius:999px;padding:11px 16px;font-size:14px;font-weight:600;cursor:pointer;background:#6c4bd3;color:white}.btn.secondary{background:#e9e5f4;color:#30234e}.status{font-size:13px;opacity:.8;min-height:18px}
+</style></head><body><div class="wrap">
+<video id="video" class="preview" autoplay playsinline muted></video>
+<img id="still" class="preview" style="display:none" alt="Captured photo">
+<div class="controls"><button class="btn secondary" id="switch" type="button">↻ Switch camera</button><button class="btn" id="capture" type="button">Take photo</button><button class="btn secondary" id="retake" type="button" style="display:none">Retake</button></div>
+<div class="status" id="status">Starting camera…</div></div><canvas id="canvas" style="display:none"></canvas>
+<script>
+const video=document.getElementById('video'), still=document.getElementById('still'), canvas=document.getElementById('canvas'), statusEl=document.getElementById('status');
+let facing='user', stream=null, captured=null;
+function send(value){window.parent.postMessage({isStreamlitMessage:true,type:'streamlit:setComponentValue',value},'*');}
+function height(){window.parent.postMessage({isStreamlitMessage:true,type:'streamlit:setFrameHeight',height:Math.max(300,document.body.scrollHeight)},'*');}
+async function startCamera(){
+  try{
+    if(stream) stream.getTracks().forEach(t=>t.stop());
+    stream=await navigator.mediaDevices.getUserMedia({audio:false,video:{facingMode:{ideal:facing},width:{ideal:1280},height:{ideal:960}}});
+    video.srcObject=stream; await video.play();
+    const track=stream.getVideoTracks()[0]; const settings=track.getSettings();
+    if(settings.facingMode) facing=settings.facingMode;
+    statusEl.textContent=(facing==='environment'?'Rear':'Front')+' camera ready';
+    video.style.display='block';still.style.display='none';document.getElementById('capture').style.display='inline-block';document.getElementById('retake').style.display='none';
+    height();
+  }catch(e){statusEl.textContent='Camera unavailable: '+(e.name||'permission/device error')+'. Check browser camera permission.';}
+}
+document.getElementById('switch').onclick=async()=>{facing=(facing==='user'?'environment':'user');await startCamera();};
+document.getElementById('capture').onclick=()=>{
+  if(!video.videoWidth){statusEl.textContent='Camera is not ready yet.';return;}
+  canvas.width=video.videoWidth;canvas.height=video.videoHeight;canvas.getContext('2d').drawImage(video,0,0);
+  captured=canvas.toDataURL('image/jpeg',0.9);still.src=captured;video.style.display='none';still.style.display='block';
+  document.getElementById('capture').style.display='none';document.getElementById('retake').style.display='inline-block';statusEl.textContent='Photo captured. Choose Add to chat to attach it.';
+  send({data_url:captured,mime:'image/jpeg',name:'Camera photo.jpg'});height();
+};
+document.getElementById('retake').onclick=()=>{captured=null;send(null);startCamera();};
+window.addEventListener('beforeunload',()=>{if(stream)stream.getTracks().forEach(t=>t.stop());});
+if(!navigator.mediaDevices||!navigator.mediaDevices.getUserMedia){statusEl.textContent='This browser does not support camera access.';}else{startCamera();}
+window.parent.postMessage({isStreamlitMessage:true,type:'streamlit:componentReady',apiVersion:1},'*');height();
+</script></body></html>'''
+with open(os.path.join(CAMERA_COMPONENT_DIR, "index.html"), "w", encoding="utf-8") as _camera_file:
+    _camera_file.write(_CAMERA_COMPONENT_HTML)
+CARELOOP_CAMERA_COMPONENT = components.declare_component("careloop_camera", path=CAMERA_COMPONENT_DIR)
+
 # Browser speech-recognition locale mapping. Unsupported/unknown choices fall back to English (India).
 SPEECH_LOCALES = {
     "English": "en-IN", "Kannada": "kn-IN", "Hindi": "hi-IN", "Tamil": "ta-IN",
@@ -2016,6 +2065,55 @@ def _render_chat_attachments(attachments, key_prefix="chat_attachment"):
             )
 
 
+def describe_attached_images(client, attachments, language="English"):
+    """Use Gemini vision to understand attached photos; return grounded context for the agent."""
+    image_attachments = [
+        item for item in (attachments or [])
+        if item.get("data") and str(item.get("mime", "")).lower().startswith("image/")
+    ]
+    if not image_attachments:
+        return ""
+    if client is None:
+        raise RuntimeError("Photo understanding needs GEMINI_API_KEY. Add it in Streamlit Cloud → Settings → Secrets.")
+
+    parts = [types.Part.from_text(text=(
+        "Carefully inspect the attached image(s). Read all visible text, including worksheet or exam questions, "
+        "numbers, labels, and diagrams. Describe relevant visual details accurately. If the user asks for answers, "
+        "solve the visible questions step by step where useful. Do not guess text that is blurry or cut off; state "
+        "what cannot be read. Return a concise but complete visual analysis in " + str(language) + "."
+    ))]
+    for item in image_attachments[:5]:
+        mime = str(item.get("mime", "image/jpeg")).lower()
+        if mime not in ("image/jpeg", "image/png", "image/webp", "image/gif"):
+            continue
+        data = item["data"]
+        if len(data) > 12 * 1024 * 1024:
+            raise RuntimeError(f"{item.get('name', 'An image')} is larger than 12 MB. Please attach a smaller image.")
+        parts.append(types.Part.from_text(text=f"Image filename: {item.get('name', 'photo')}"))
+        parts.append(types.Part.from_bytes(data=data, mime_type=mime))
+    if len(parts) == 1:
+        return ""
+    try:
+        response = client.models.generate_content(
+            model=CHAT_MODEL,
+            contents=[types.Content(role="user", parts=parts)],
+            config=types.GenerateContentConfig(
+                system_instruction=(
+                    "You are Careloop's visual understanding component. Extract evidence from the provided image(s). "
+                    "Never invent unreadable text or details."
+                ),
+                max_output_tokens=1800,
+                temperature=0.2,
+            ),
+        )
+    except Exception as exc:
+        raise RuntimeError(f"Careloop could not read the attached photo ({type(exc).__name__}: {exc}).") from exc
+    analysis = (getattr(response, "text", None) or "").strip()
+    if not analysis:
+        raise RuntimeError("Careloop received the photo but could not extract readable content. Try a clearer picture.")
+    return analysis
+
+
 def companion_page(client):
     st.markdown("## 💬 " + tr("companion"))
     st.caption(tr("chat_caption"))
@@ -2040,8 +2138,8 @@ def companion_page(client):
             if item.get("attachments"):
                 _render_chat_attachments(item["attachments"], f"history_{message_index}")
 
-    # ChatGPT-style attachment composer. Uploads are kept in session state and
-    # displayed in the conversation; they are deliberately NOT passed to the AI.
+    # ChatGPT-style attachment composer. Image attachments are passed through
+    # Gemini vision before the agent responds; other files remain display/download only.
     st.session_state.setdefault("pending_chat_attachments", [])
     st.session_state.setdefault("chat_attachment_widget_version", 0)
     upload_version = st.session_state.chat_attachment_widget_version
@@ -2073,7 +2171,7 @@ def companion_page(client):
             captured = None
             selected_files = []
             if choice == "Camera":
-                captured = st.camera_input("Take a picture", key=f"chat_camera_{upload_version}")
+                captured = CARELOOP_CAMERA_COMPONENT(key=f"chat_camera_{upload_version}", default=None)
             elif choice == "Photos":
                 selected_files = st.file_uploader(
                     "Choose photos", type=["png", "jpg", "jpeg", "webp", "gif"],
@@ -2086,12 +2184,18 @@ def companion_page(client):
                 ) or []
             if st.button("Add to chat", key=f"add_attachments_{upload_version}", use_container_width=True):
                 additions = []
-                if captured is not None:
-                    item = _chat_attachment_bytes(captured)
-                    if item:
-                        item["name"] = "Camera photo.jpg"
-                        item["mime"] = "image/jpeg"
-                        additions.append(item)
+                if isinstance(captured, dict) and captured.get("data_url", "").startswith("data:image/"):
+                    try:
+                        header, encoded = captured["data_url"].split(",", 1)
+                        image_data = base64.b64decode(encoded)
+                        if image_data:
+                            additions.append({
+                                "name": captured.get("name", "Camera photo.jpg"),
+                                "mime": captured.get("mime", "image/jpeg"),
+                                "data": image_data,
+                            })
+                    except Exception:
+                        st.warning("The camera photo could not be read. Please retake it.")
                 for uploaded in selected_files:
                     item = _chat_attachment_bytes(uploaded)
                     if item:
@@ -2124,9 +2228,22 @@ def companion_page(client):
             with st.spinner("Careloop is creating your picture..." if is_image_generation_request(clean_prompt) else tr("thinking")):
                 try:
                     st.session_state["agent_generated_image_bytes"] = None
+                    image_context = describe_attached_images(
+                        client=client,
+                        attachments=attachments_to_send,
+                        language=st.session_state.language,
+                    )
+                    agent_prompt = clean_prompt
+                    if image_context:
+                        agent_prompt = (
+                            clean_prompt
+                            + "\n\n[Visual information extracted from the photo attached to this message. "
+                            + "Use this as evidence to answer the user's request; do not claim you cannot see the photo.]\n"
+                            + image_context
+                        )
                     answer = careloop_agent(
                         client=client,
-                        user_prompt=clean_prompt,
+                        user_prompt=agent_prompt,
                         user_email=st.session_state.user["email"],
                         language=st.session_state.language,
                         name=st.session_state.user["name"],
@@ -2143,7 +2260,7 @@ def companion_page(client):
                     st.error(error_message)
         st.rerun()
 
-    st.caption("Photos and files appear in the chat. Attachments are not analysed by Careloop and are kept only for the current active session; saved chat history currently stores message text only.")
+    st.caption("Photos appear in the chat and are analysed when you ask a question about them. Other files appear as attachments but are not analysed. Attachments remain in the active session; saved chat history stores message text only.")
 
     # Keep the original one-shot recording workflow available as a fallback.
     with st.expander("Use one-time voice recording instead"):
