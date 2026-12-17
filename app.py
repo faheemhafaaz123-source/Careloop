@@ -1982,6 +1982,40 @@ def live_voice_page(client):
             if item.get("image_bytes"):
                 st.image(item["image_bytes"], use_container_width=True)
 
+def _chat_attachment_bytes(uploaded_file):
+    """Normalize a Streamlit upload/camera capture without sending it to an AI model."""
+    if uploaded_file is None:
+        return None
+    try:
+        data = uploaded_file.getvalue()
+        if not data:
+            return None
+        return {
+            "name": getattr(uploaded_file, "name", "Camera photo") or "Attachment",
+            "mime": getattr(uploaded_file, "type", "application/octet-stream") or "application/octet-stream",
+            "data": data,
+        }
+    except Exception:
+        return None
+
+
+def _render_chat_attachments(attachments, key_prefix="chat_attachment"):
+    """Render attached images inline and other files as downloadable items."""
+    for index, attachment in enumerate(attachments or []):
+        data = attachment.get("data")
+        name = attachment.get("name", "Attachment")
+        mime = attachment.get("mime", "application/octet-stream")
+        if not data:
+            continue
+        if str(mime).startswith("image/"):
+            st.image(data, caption=name, use_container_width=True)
+        else:
+            st.download_button(
+                label=f"📎 {name}", data=data, file_name=name,
+                mime=mime, key=f"{key_prefix}_{index}_{hashlib.sha1(name.encode('utf-8')).hexdigest()[:8]}",
+            )
+
+
 def companion_page(client):
     st.markdown("## 💬 " + tr("companion"))
     st.caption(tr("chat_caption"))
@@ -1992,46 +2026,124 @@ def companion_page(client):
         st.json(cloudflare_secret_diagnostic())
     if st.session_state.get("chat_storage_error"):
         st.error("Chat history could not connect to Firestore. Messages will not be saved until Firebase is fixed.")
-
     if st.session_state.get("chat_save_warning"):
         st.warning("A message could not be saved to Firestore. Check Firebase Admin configuration; this message may be lost after the session ends.")
 
     st.markdown("---")
     st.markdown("### 💬 Text chat")
-    for item in st.session_state.chat_history:
+    for message_index, item in enumerate(st.session_state.chat_history):
         with st.chat_message(item["role"]):
-            st.markdown(item["content"])
+            if item.get("content"):
+                st.markdown(item["content"])
             if item.get("image_bytes"):
                 st.image(item["image_bytes"], use_container_width=True)
+            if item.get("attachments"):
+                _render_chat_attachments(item["attachments"], f"history_{message_index}")
 
-    with st.form("chat_form", clear_on_submit=True):
-        prompt = st.text_area(tr("message"), height=90, key="typed_prompt")
-        sent = st.form_submit_button(tr("send"), use_container_width=True)
+    # ChatGPT-style attachment composer. Uploads are kept in session state and
+    # displayed in the conversation; they are deliberately NOT passed to the AI.
+    st.session_state.setdefault("pending_chat_attachments", [])
+    st.session_state.setdefault("chat_attachment_widget_version", 0)
+    upload_version = st.session_state.chat_attachment_widget_version
 
-    if sent and prompt.strip():
+    pending = st.session_state.pending_chat_attachments
+    if pending:
+        st.markdown("**Attachments ready to send**")
+        preview_cols = st.columns(min(len(pending), 4))
+        for i, attachment in enumerate(pending):
+            with preview_cols[i % len(preview_cols)]:
+                if attachment["mime"].startswith("image/"):
+                    st.image(attachment["data"], caption=attachment["name"], use_container_width=True)
+                else:
+                    st.caption("📎 " + attachment["name"])
+        if st.button("Remove all attachments", key=f"remove_pending_{upload_version}"):
+            st.session_state.pending_chat_attachments = []
+            st.session_state.chat_attachment_widget_version += 1
+            st.rerun()
+
+    composer_left, composer_right = st.columns([0.13, 0.87], vertical_alignment="bottom")
+    with composer_left:
+        with st.popover("＋", help="Add a photo or file"):
+            st.caption("Add to your message")
+            choice = st.radio(
+                "Attachment type", ["Camera", "Photos", "Files"],
+                horizontal=False, label_visibility="collapsed",
+                key=f"attachment_choice_{upload_version}",
+            )
+            captured = None
+            selected_files = []
+            if choice == "Camera":
+                captured = st.camera_input("Take a picture", key=f"chat_camera_{upload_version}")
+            elif choice == "Photos":
+                selected_files = st.file_uploader(
+                    "Choose photos", type=["png", "jpg", "jpeg", "webp", "gif"],
+                    accept_multiple_files=True, key=f"chat_photos_{upload_version}",
+                ) or []
+            else:
+                selected_files = st.file_uploader(
+                    "Choose files", type=["pdf", "txt", "doc", "docx", "csv", "xlsx", "pptx", "zip"],
+                    accept_multiple_files=True, key=f"chat_files_{upload_version}",
+                ) or []
+            if st.button("Add to chat", key=f"add_attachments_{upload_version}", use_container_width=True):
+                additions = []
+                if captured is not None:
+                    item = _chat_attachment_bytes(captured)
+                    if item:
+                        item["name"] = "Camera photo.jpg"
+                        item["mime"] = "image/jpeg"
+                        additions.append(item)
+                for uploaded in selected_files:
+                    item = _chat_attachment_bytes(uploaded)
+                    if item:
+                        additions.append(item)
+                if additions:
+                    st.session_state.pending_chat_attachments.extend(additions)
+                    st.session_state.chat_attachment_widget_version += 1
+                    st.rerun()
+                else:
+                    st.info("Choose or capture something first.")
+
+    with composer_right:
+        prompt = st.text_area(
+            "Message Careloop", height=78, key=f"typed_prompt_{upload_version}",
+            placeholder="Message Careloop…", label_visibility="collapsed",
+        )
+        send_clicked = st.button("Send  ➤", key=f"send_chat_message_{upload_version}", use_container_width=True)
+
+    if send_clicked and (prompt.strip() or st.session_state.pending_chat_attachments):
         clean_prompt = prompt.strip()
-        add_chat_message("user", clean_prompt)
-        with st.spinner("Careloop is creating your picture..." if is_image_generation_request(clean_prompt) else tr("thinking")):
-            try:
-                st.session_state["agent_generated_image_bytes"] = None
-                answer = careloop_agent(
-                    client=client,
-                    user_prompt=clean_prompt,
-                    user_email=st.session_state.user["email"],
-                    language=st.session_state.language,
-                    name=st.session_state.user["name"],
-                    history=st.session_state.chat_history[:-1],
-                    voice_mode=False,
-                )
-                generated_image = st.session_state.pop("agent_generated_image_bytes", None)
-                add_chat_message("assistant", answer, image_bytes=generated_image)
-                st.session_state.last_reply = answer
-            except Exception as exc:
-                error_message = f"Careloop couldn't process that message. {type(exc).__name__}: {exc}"
-                add_chat_message("assistant", error_message)
-                st.session_state.last_reply = error_message
-                st.error(error_message)
+        attachments_to_send = list(st.session_state.pending_chat_attachments)
+        display_text = clean_prompt or ("Sent " + ("a photo" if any(a["mime"].startswith("image/") for a in attachments_to_send) else "an attachment"))
+        add_chat_message("user", display_text)
+        # Attachment bytes are held for this active session and rendered inline.
+        # They are not analysed or sent to Groq/Gemini. Firestore currently stores text only.
+        st.session_state.chat_history[-1]["attachments"] = attachments_to_send
+        st.session_state.pending_chat_attachments = []
+        st.session_state.chat_attachment_widget_version += 1
+        if clean_prompt:
+            with st.spinner("Careloop is creating your picture..." if is_image_generation_request(clean_prompt) else tr("thinking")):
+                try:
+                    st.session_state["agent_generated_image_bytes"] = None
+                    answer = careloop_agent(
+                        client=client,
+                        user_prompt=clean_prompt,
+                        user_email=st.session_state.user["email"],
+                        language=st.session_state.language,
+                        name=st.session_state.user["name"],
+                        history=st.session_state.chat_history[:-1],
+                        voice_mode=False,
+                    )
+                    generated_image = st.session_state.pop("agent_generated_image_bytes", None)
+                    add_chat_message("assistant", answer, image_bytes=generated_image)
+                    st.session_state.last_reply = answer
+                except Exception as exc:
+                    error_message = f"Careloop couldn't process that message. {type(exc).__name__}: {exc}"
+                    add_chat_message("assistant", error_message)
+                    st.session_state.last_reply = error_message
+                    st.error(error_message)
         st.rerun()
+
+    st.caption("Photos and files appear in the chat. Attachments are not analysed by Careloop and are kept only for the current active session; saved chat history currently stores message text only.")
 
     # Keep the original one-shot recording workflow available as a fallback.
     with st.expander("Use one-time voice recording instead"):
@@ -2083,6 +2195,7 @@ def companion_page(client):
             st.session_state.active_conversation_id = new_id
             st.session_state.chat_history = []
             st.session_state.chat_history_loaded = True
+            st.session_state.pending_chat_attachments = []
             for key in ["last_reply", "reply_audio", "voice_transcript",
                         "live_voice_last_event_id", "live_voice_audio_id", "live_voice_audio_b64",
                         "live_voice_reply_id", "live_voice_reply_text",
