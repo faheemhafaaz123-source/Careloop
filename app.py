@@ -347,6 +347,224 @@ def get_firestore_client():
         return None
 
 
+
+# ============================================================
+# Persistent conversation history (Firestore)
+# ============================================================
+def _chat_owner_key(email):
+    """Use a stable non-reversible key; never put raw email in document paths."""
+    return hashlib.sha256(str(email).strip().lower().encode("utf-8")).hexdigest()
+
+
+def _chat_user_ref(client, email):
+    return client.collection("careloop_users").document(_chat_owner_key(email))
+
+
+def list_saved_conversations(email):
+    client = get_firestore_client()
+    if client is None:
+        return None
+    try:
+        docs = (_chat_user_ref(client, email).collection("conversations")
+                .order_by("updated_at", direction=firestore.Query.DESCENDING)
+                .limit(100).stream())
+        return [{"id": d.id, **(d.to_dict() or {})} for d in docs]
+    except Exception as exc:
+        print(f"Careloop conversation list failed: {type(exc).__name__}: {exc}")
+        return None
+
+
+def create_saved_conversation(email, title="New chat"):
+    client = get_firestore_client()
+    if client is None:
+        return None
+    try:
+        ref = _chat_user_ref(client, email).collection("conversations").document()
+        now = datetime.now(ZoneInfo("Asia/Kolkata")).isoformat()
+        ref.set({"title": title[:80], "created_at": now, "updated_at": now,
+                 "message_count": 0, "last_message_preview": ""})
+        return ref.id
+    except Exception as exc:
+        print(f"Careloop conversation create failed: {type(exc).__name__}: {exc}")
+        return None
+
+
+def load_saved_messages(email, conversation_id):
+    client = get_firestore_client()
+    if client is None or not conversation_id:
+        return None
+    try:
+        conv = (_chat_user_ref(client, email).collection("conversations")
+                .document(str(conversation_id)))
+        if not conv.get().exists:
+            return None
+        docs = conv.collection("messages").order_by("sequence").stream()
+        return [{"role": d.to_dict().get("role", "assistant"),
+                 "content": d.to_dict().get("content", ""),
+                 "created_at": d.to_dict().get("created_at", "")}
+                for d in docs]
+    except Exception as exc:
+        print(f"Careloop message load failed: {type(exc).__name__}: {exc}")
+        return None
+
+
+def save_chat_message(email, conversation_id, role, content):
+    client = get_firestore_client()
+    if client is None or not conversation_id:
+        return False
+    try:
+        conv = (_chat_user_ref(client, email).collection("conversations")
+                .document(str(conversation_id)))
+        snap = conv.get()
+        if not snap.exists:
+            return False
+        data = snap.to_dict() or {}
+        sequence = int(data.get("message_count", 0))
+        now = datetime.now(ZoneInfo("Asia/Kolkata")).isoformat()
+        clean_content = str(content)[:20000]
+        conv.collection("messages").document(f"{sequence:08d}").set({
+            "role": role, "content": clean_content,
+            "created_at": now, "sequence": sequence,
+        })
+        update = {"message_count": sequence + 1, "updated_at": now,
+                  "last_message_preview": clean_content[:160]}
+        if sequence == 0 and role == "user":
+            update["title"] = clean_content[:60] or "New chat"
+        conv.set(update, merge=True)
+        return True
+    except Exception as exc:
+        print(f"Careloop message save failed: {type(exc).__name__}: {exc}")
+        return False
+
+
+def rename_saved_conversation(email, conversation_id, title):
+    client = get_firestore_client()
+    if client is None:
+        return False
+    try:
+        ref = (_chat_user_ref(client, email).collection("conversations")
+               .document(str(conversation_id)))
+        if not ref.get().exists:
+            return False
+        ref.set({"title": str(title).strip()[:80],
+                 "updated_at": datetime.now(ZoneInfo("Asia/Kolkata")).isoformat()}, merge=True)
+        return True
+    except Exception as exc:
+        print(f"Careloop conversation rename failed: {type(exc).__name__}: {exc}")
+        return False
+
+
+def delete_saved_conversation(email, conversation_id):
+    client = get_firestore_client()
+    if client is None:
+        return False
+    try:
+        ref = (_chat_user_ref(client, email).collection("conversations")
+               .document(str(conversation_id)))
+        if not ref.get().exists:
+            return False
+        for msg in ref.collection("messages").stream():
+            msg.reference.delete()
+        ref.delete()
+        return True
+    except Exception as exc:
+        print(f"Careloop conversation delete failed: {type(exc).__name__}: {exc}")
+        return False
+
+
+def initialize_chat_session():
+    """Load the selected account's active conversation, creating one if needed."""
+    email = st.session_state.user["email"]
+    owner = _chat_owner_key(email)
+    if st.session_state.get("chat_owner_key") != owner:
+        st.session_state.chat_owner_key = owner
+        st.session_state.active_conversation_id = None
+        st.session_state.chat_history = []
+    if st.session_state.get("chat_history_loaded"):
+        return
+    conversations = list_saved_conversations(email)
+    if conversations is None:
+        st.session_state.chat_storage_error = True
+        st.session_state.chat_history = []
+        st.session_state.chat_history_loaded = True
+        return
+    st.session_state.chat_storage_error = False
+    active_id = st.session_state.get("active_conversation_id")
+    valid_ids = {item["id"] for item in conversations}
+    if active_id not in valid_ids:
+        active_id = conversations[0]["id"] if conversations else create_saved_conversation(email)
+    st.session_state.active_conversation_id = active_id
+    messages = load_saved_messages(email, active_id) if active_id else []
+    st.session_state.chat_history = messages or []
+    st.session_state.chat_history_loaded = True
+
+
+def add_chat_message(role, content, image_bytes=None):
+    """Update the visible transcript and persist text to the active conversation."""
+    item = {"role": role, "content": str(content)}
+    if image_bytes is not None:
+        item["image_bytes"] = image_bytes  # current session only; Storage not configured here
+    st.session_state.chat_history.append(item)
+    email = st.session_state.user["email"]
+    conv_id = st.session_state.get("active_conversation_id")
+    if not save_chat_message(email, conv_id, role, content):
+        st.session_state.chat_save_warning = True
+
+
+def render_chat_history_controls(key_prefix="chat"):
+    """Shared saved-chat controls shown in Text Chat and Live Voice."""
+    email = st.session_state.user["email"]
+    conversations = list_saved_conversations(email)
+    if conversations is None:
+        st.error("Saved chat storage is unavailable. Check Firebase Admin configuration and server logs.")
+        return
+    current_id = st.session_state.get("active_conversation_id")
+    labels = {c["id"]: (c.get("title") or "New chat") for c in conversations}
+    if conversations:
+        ids = list(labels)
+        if current_id not in ids:
+            current_id = ids[0]
+            st.session_state.active_conversation_id = current_id
+            st.session_state.chat_history = load_saved_messages(email, current_id) or []
+        selected = st.selectbox("Saved conversations", ids,
+            index=ids.index(current_id), format_func=lambda cid: labels[cid],
+            key=f"{key_prefix}_saved_conversation")
+        if selected != current_id:
+            st.session_state.active_conversation_id = selected
+            st.session_state.chat_history = load_saved_messages(email, selected) or []
+            st.session_state.chat_history_loaded = True
+            st.rerun()
+    a, b = st.columns(2)
+    with a:
+        if st.button("＋ New chat", key=f"{key_prefix}_new_chat", use_container_width=True):
+            new_id = create_saved_conversation(email)
+            if not new_id:
+                st.error("Could not create a saved conversation. Check Firebase.")
+            else:
+                st.session_state.active_conversation_id = new_id
+                st.session_state.chat_history = []
+                st.session_state.chat_history_loaded = True
+                for k in ("last_reply", "reply_audio", "voice_transcript"):
+                    st.session_state.pop(k, None)
+                st.rerun()
+    with b:
+        if conversations and st.button("Delete this chat", key=f"{key_prefix}_delete_chat", use_container_width=True):
+            if delete_saved_conversation(email, st.session_state.active_conversation_id):
+                st.session_state.active_conversation_id = None
+                st.session_state.chat_history = []
+                st.session_state.chat_history_loaded = False
+                st.rerun()
+            else:
+                st.error("Could not delete this conversation.")
+    if conversations:
+        with st.expander("Rename current chat"):
+            new_title = st.text_input("Conversation title", value=labels.get(current_id, "New chat"), key=f"{key_prefix}_rename_value")
+            if st.button("Save title", key=f"{key_prefix}_rename_button"):
+                if rename_saved_conversation(email, current_id, new_title):
+                    st.rerun()
+                else:
+                    st.error("Could not rename this conversation.")
+
 def firestore_reminder_document_id(email, reminder_id):
     owner_key = hashlib.sha256(email.strip().lower().encode("utf-8")).hexdigest()[:24]
     return f"{owner_key}_{reminder_id}"
@@ -1546,8 +1764,8 @@ def live_voice_page(client):
         "Tap Start and speak. Careloop's shared agent handles your request and uses its available tools; "
         "your browser reads the reply aloud."
     )
-    if "chat_history" not in st.session_state:
-        st.session_state.chat_history = []
+    initialize_chat_session()
+    render_chat_history_controls("live")
 
     defaults = {
         "live_voice_reply_id": "",
@@ -1585,7 +1803,7 @@ def live_voice_page(client):
             st.session_state.live_voice_reply_text = ""
             st.session_state.live_voice_server_error = ""
             try:
-                st.session_state.chat_history.append({"role": "user", "content": transcript})
+                add_chat_message("user", transcript)
                 detected_language = detect_text_language(transcript, selected_language)
                 answer = careloop_agent(
                     client=client,
@@ -1596,7 +1814,7 @@ def live_voice_page(client):
                     history=st.session_state.chat_history[:-1],
                     voice_mode=True,
                 )
-                st.session_state.chat_history.append({"role": "assistant", "content": answer})
+                add_chat_message("assistant", answer)
                 st.session_state.last_reply = answer
                 st.session_state.live_voice_reply_text = answer
                 st.session_state.live_voice_reply_id = event_id
@@ -1604,7 +1822,7 @@ def live_voice_page(client):
             except Exception as exc:
                 error_text = f"Careloop couldn't process that voice message: {type(exc).__name__}: {exc}"
                 st.session_state.live_voice_server_error = error_text
-                st.session_state.chat_history.append({"role": "assistant", "content": error_text})
+                add_chat_message("assistant", error_text)
             st.session_state.live_voice_resume_token = event_id
             st.rerun()
 
@@ -1622,8 +1840,13 @@ def companion_page(client):
     st.markdown("## 💬 " + tr("companion"))
     st.caption(tr("chat_caption"))
     st.caption("🤖 Agent Brain: plans each request, uses available reminder tools when needed, checks their results, and replies honestly.")
-    if "chat_history" not in st.session_state:
-        st.session_state.chat_history = []
+    initialize_chat_session()
+    render_chat_history_controls("text")
+    if st.session_state.get("chat_storage_error"):
+        st.error("Chat history could not connect to Firestore. Messages will not be saved until Firebase is fixed.")
+
+    if st.session_state.get("chat_save_warning"):
+        st.warning("A message could not be saved to Firestore. Check Firebase Admin configuration; this message may be lost after the session ends.")
 
     st.markdown("---")
     st.markdown("### 💬 Text chat")
@@ -1639,7 +1862,7 @@ def companion_page(client):
 
     if sent and prompt.strip():
         clean_prompt = prompt.strip()
-        st.session_state.chat_history.append({"role": "user", "content": clean_prompt})
+        add_chat_message("user", clean_prompt)
         with st.spinner("Careloop is creating your picture..." if is_image_generation_request(clean_prompt) else tr("thinking")):
             try:
                 if is_image_generation_request(clean_prompt):
@@ -1647,10 +1870,7 @@ def companion_page(client):
                         client, clean_prompt, st.session_state.language,
                         st.session_state.user["name"]
                     )
-                    st.session_state.chat_history.append({
-                        "role": "assistant", "content": answer,
-                        "image_bytes": image_bytes,
-                    })
+                    add_chat_message("assistant", answer, image_bytes=image_bytes)
                 else:
                     answer = careloop_agent(
                         client=client,
@@ -1661,11 +1881,11 @@ def companion_page(client):
                         history=st.session_state.chat_history[:-1],
                         voice_mode=False,
                     )
-                    st.session_state.chat_history.append({"role": "assistant", "content": answer})
+                    add_chat_message("assistant", answer)
                 st.session_state.last_reply = answer
             except Exception as exc:
                 error_message = f"Careloop couldn't process that message. {type(exc).__name__}: {exc}"
-                st.session_state.chat_history.append({"role": "assistant", "content": error_message})
+                add_chat_message("assistant", error_message)
                 st.session_state.last_reply = error_message
                 st.error(error_message)
         st.rerun()
@@ -1681,7 +1901,7 @@ def companion_page(client):
                     if not transcript:
                         st.warning(tr("no_speech"))
                     else:
-                        st.session_state.chat_history.append({"role": "user", "content": transcript})
+                        add_chat_message("user", transcript)
                         answer = careloop_agent(
                             client=client,
                             user_prompt=transcript,
@@ -1691,7 +1911,7 @@ def companion_page(client):
                             history=st.session_state.chat_history[:-1],
                             voice_mode=True,
                         )
-                        st.session_state.chat_history.append({"role": "assistant", "content": answer})
+                        add_chat_message("assistant", answer)
                         st.session_state.last_reply = answer
                         st.session_state.voice_transcript = transcript
                         st.rerun()
@@ -1712,13 +1932,19 @@ def companion_page(client):
             st.audio(st.session_state.reply_audio, format="audio/wav")
             st.caption(tr("audio_note"))
 
-    if st.button(tr("clear_chat"), key="clear_chat"):
-        for key in ["chat_history", "last_reply", "reply_audio", "voice_transcript",
-                    "live_voice_last_event_id", "live_voice_audio_id", "live_voice_audio_b64",
-                    "live_voice_reply_id", "live_voice_reply_text",
-                    "live_voice_resume_token", "live_voice_server_error", "live_voice_detected_language"]:
-            st.session_state.pop(key, None)
-        st.rerun()
+    if st.button("＋ Start a new conversation", key="clear_chat"):
+        new_id = create_saved_conversation(st.session_state.user["email"])
+        if new_id:
+            st.session_state.active_conversation_id = new_id
+            st.session_state.chat_history = []
+            st.session_state.chat_history_loaded = True
+            for key in ["last_reply", "reply_audio", "voice_transcript",
+                        "live_voice_last_event_id", "live_voice_audio_id", "live_voice_audio_b64",
+                        "live_voice_reply_id", "live_voice_reply_text",
+                        "live_voice_resume_token", "live_voice_server_error", "live_voice_detected_language"]:
+                st.session_state.pop(key, None)
+            st.rerun()
+        st.error("Could not start a new conversation. Check Firebase configuration.")
 
 
 def generate_quiz_content_with_retry(client, prompt, max_attempts=3):
@@ -2207,6 +2433,8 @@ def main():
                     st.session_state.pop(key, None)
             st.session_state.user = None
             st.session_state.is_creator = False
+            for key in ["chat_history", "chat_owner_key", "active_conversation_id", "chat_history_loaded", "chat_storage_error"]:
+                st.session_state.pop(key, None)
             st.rerun()
 
     if not client:
