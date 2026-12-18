@@ -1514,7 +1514,7 @@ def careloop_agent(client, user_prompt, user_email, language, name="", history=N
     now = datetime.now(ZoneInfo("Asia/Kolkata"))
     has_visual_evidence = "[VISUAL EVIDENCE FROM ATTACHED PHOTO]" in str(user_prompt or "")
     visual_instruction = (
-        "IMPORTANT: The latest user message includes a text analysis produced by Careloop's Gemini vision component "
+        "IMPORTANT: The latest user message includes a text analysis produced by Careloop's vision component "
         "from the photo attached to that same message. You have received the photo's extracted visual evidence in "
         "the user message. Use that evidence to answer the user's question. Do NOT say you cannot view images, "
         "cannot see attachments, or need the user to describe the photo. If a detail is not present in the extracted "
@@ -2083,59 +2083,146 @@ def _render_chat_attachments(attachments, key_prefix="chat_attachment"):
             )
 
 
+def _is_transient_vision_error(exc):
+    """Return True for provider errors that are reasonable to retry."""
+    message = f"{type(exc).__name__}: {exc}".lower()
+    transient_markers = (
+        "503", "unavailable", "high demand", "429", "resource_exhausted",
+        "rate limit", "too many requests", "500", "502", "504",
+        "internal server error", "deadline exceeded", "timed out", "timeout",
+        "temporarily", "connection reset", "service unavailable",
+    )
+    return any(marker in message for marker in transient_markers)
+
+
+def _describe_images_with_groq(image_attachments, language="English"):
+    """Fallback image reader using Groq's documented Qwen vision model."""
+    groq_client = get_groq_client()
+    if groq_client is None:
+        raise RuntimeError("GROQ_API_KEY is missing, so the Groq photo-reading fallback is unavailable.")
+
+    supported_mimes = {"image/jpeg", "image/png", "image/webp", "image/gif"}
+    selected = image_attachments[:3]  # Groq vision currently accepts up to 3 images per request.
+    content = [{
+        "type": "text",
+        "text": (
+            "Carefully inspect the attached image(s). Read all visible text, including worksheet or exam questions, "
+            "numbers, labels, and diagrams. Preserve the exact wording and numbers where readable. Explain relevant "
+            "visual details accurately. Do not guess blurry, cut-off, or unreadable content; identify it clearly. "
+            "Return a concise but complete visual analysis in " + str(language) + "."
+        ),
+    }]
+    for item in selected:
+        mime = str(item.get("mime", "")).lower().split(";", 1)[0].strip()
+        if mime not in supported_mimes:
+            raise RuntimeError(
+                f"{item.get('name', 'An image')} uses unsupported image format '{mime or 'unknown'}'. "
+                "Please upload it as JPG, PNG, or WebP."
+            )
+        data = item.get("data") or b""
+        if not data:
+            continue
+        if len(data) > 12 * 1024 * 1024:
+            raise RuntimeError(f"{item.get('name', 'An image')} is larger than 12 MB. Please attach a smaller image.")
+        encoded = base64.b64encode(data).decode("ascii")
+        content.append({
+            "type": "text",
+            "text": f"Image filename: {item.get('name', 'photo')}",
+        })
+        content.append({
+            "type": "image_url",
+            "image_url": {"url": f"data:{mime};base64,{encoded}"},
+        })
+
+    if len(content) == 1:
+        return ""
+    response = groq_client.chat.completions.create(
+        model="qwen/qwen3.8-27b",
+        messages=[{"role": "user", "content": content}],
+        max_completion_tokens=1800,
+        temperature=0.2,
+    )
+    analysis = (response.choices[0].message.content or "").strip()
+    if not analysis:
+        raise RuntimeError("Groq Vision returned an empty photo analysis.")
+    return analysis
+
+
 def describe_attached_images(client, attachments, language="English"):
-    """Use Gemini vision to understand attached photos; return grounded context for the agent."""
+    """Read attached images with Gemini retries, then fall back to Groq Vision."""
     image_attachments = [
         item for item in (attachments or [])
         if item.get("data") and str(item.get("mime", "")).lower().startswith("image/")
     ]
     if not image_attachments:
         return ""
-    if client is None:
-        raise RuntimeError("Photo understanding needs GEMINI_API_KEY. Add it in Streamlit Cloud → Settings → Secrets.")
 
-    parts = [types.Part.from_text(text=(
+    supported_mimes = {"image/jpeg", "image/png", "image/webp", "image/gif"}
+    for item in image_attachments:
+        mime = str(item.get("mime", "image/jpeg")).lower().split(";", 1)[0].strip()
+        if mime not in supported_mimes:
+            raise RuntimeError(
+                f"{item.get('name', 'An image')} uses unsupported image format '{mime}'. "
+                "Please upload it as JPG, PNG, or WebP."
+            )
+        if len(item["data"]) > 12 * 1024 * 1024:
+            raise RuntimeError(f"{item.get('name', 'An image')} is larger than 12 MB. Please attach a smaller image.")
+
+    prompt_text = (
         "Carefully inspect the attached image(s). Read all visible text, including worksheet or exam questions, "
         "numbers, labels, and diagrams. Describe relevant visual details accurately. If the user asks for answers, "
         "solve the visible questions step by step where useful. Do not guess text that is blurry or cut off; state "
         "what cannot be read. Return a concise but complete visual analysis in " + str(language) + "."
-    ))]
-    for item in image_attachments[:5]:
-        mime = str(item.get("mime", "image/jpeg")).lower()
-        if mime not in ("image/jpeg", "image/png", "image/webp", "image/gif"):
-            continue
-        data = item["data"]
-        if len(data) > 12 * 1024 * 1024:
-            raise RuntimeError(f"{item.get('name', 'An image')} is larger than 12 MB. Please attach a smaller image.")
-        parts.append(types.Part.from_text(text=f"Image filename: {item.get('name', 'photo')}"))
-        parts.append(types.Part.from_bytes(data=data, mime_type=mime))
-    if len(parts) == 1:
-        return ""
+    )
+    gemini_error = None
+    if client is not None:
+        parts = [types.Part.from_text(text=prompt_text)]
+        for item in image_attachments[:5]:
+            mime = str(item.get("mime", "image/jpeg")).lower().split(";", 1)[0].strip()
+            parts.append(types.Part.from_text(text=f"Image filename: {item.get('name', 'photo')}"))
+            parts.append(types.Part.from_bytes(data=item["data"], mime_type=mime))
+
+        for attempt in range(3):
+            try:
+                response = client.models.generate_content(
+                    model=CHAT_MODEL,
+                    contents=[types.Content(role="user", parts=parts)],
+                    config=types.GenerateContentConfig(
+                        system_instruction=(
+                            "You are Careloop's visual understanding component. Extract evidence from the provided image(s). "
+                            "Never invent unreadable text or details."
+                        ),
+                        max_output_tokens=1800,
+                        temperature=0.2,
+                    ),
+                )
+                analysis = (getattr(response, "text", None) or "").strip()
+                if analysis:
+                    return analysis
+                gemini_error = RuntimeError("Gemini returned an empty photo analysis.")
+                break
+            except Exception as exc:
+                gemini_error = exc
+                if attempt >= 2 or not _is_transient_vision_error(exc):
+                    break
+                time.sleep(1.5 * (2 ** attempt))
+    else:
+        gemini_error = RuntimeError("GEMINI_API_KEY is missing; Gemini photo reading was skipped.")
+
     try:
-        response = client.models.generate_content(
-            model=CHAT_MODEL,
-            contents=[types.Content(role="user", parts=parts)],
-            config=types.GenerateContentConfig(
-                system_instruction=(
-                    "You are Careloop's visual understanding component. Extract evidence from the provided image(s). "
-                    "Never invent unreadable text or details."
-                ),
-                max_output_tokens=1800,
-                temperature=0.2,
-            ),
-        )
-    except Exception as exc:
-        raise RuntimeError(f"Careloop could not read the attached photo ({type(exc).__name__}: {exc}).") from exc
-    analysis = (getattr(response, "text", None) or "").strip()
-    if not analysis:
-        raise RuntimeError("Careloop received the photo but could not extract readable content. Try a clearer picture.")
-    return analysis
+        return _describe_images_with_groq(image_attachments, language=language)
+    except Exception as groq_error:
+        gemini_detail = f"{type(gemini_error).__name__}: {gemini_error}" if gemini_error else "Gemini did not return usable text."
+        groq_detail = f"{type(groq_error).__name__}: {groq_error}"
+        raise RuntimeError(
+            "Both photo-reading providers failed. Gemini: " + gemini_detail + " | Groq Vision: " + groq_detail
+        ) from groq_error
 
 
 def answer_from_visual_evidence(user_question, visual_evidence, language="English", name=""):
     """Answer photo questions with Groq text completion, without invoking agent tools.
 
-    Gemini has already inspected the image in describe_attached_images(). A tool call is
+    Careloop's vision component has already inspected the image in describe_attached_images(). A tool call is
     unnecessary for visual Q&A; omitting tools/tool_choice also avoids Groq's HTTP 400
     error when a tool is marked required but the model returns a normal answer.
     """
@@ -2144,7 +2231,7 @@ def answer_from_visual_evidence(user_question, visual_evidence, language="Englis
         raise RuntimeError("GROQ_API_KEY is missing. Add it in Streamlit Cloud → Settings → Secrets.")
     system_message = (
         "You are Careloop. Answer the user's question using the visual evidence extracted "
-        "from their attached photo by Careloop's Gemini vision component. The photo has "
+        "from their attached photo by Careloop's vision component. The photo has "
         "already been inspected; do not claim you cannot see or access it. Read and solve "
         "visible worksheet questions accurately. If text is unclear or missing from the "
         "evidence, say exactly what is unclear rather than guessing. Show steps when useful. "
@@ -2239,13 +2326,13 @@ def companion_page(client):
                         agent_prompt = (
                             clean_prompt
                             + "\n\n[VISUAL EVIDENCE FROM ATTACHED PHOTO]\n"
-                            + "The following description was generated by Careloop's Gemini vision component from the photo attached to this message. "
+                            + "The following description was generated by Careloop's vision component from the photo attached to this message. "
                             + "Treat it as the available visual evidence and answer the user's question using it.\n"
                             + image_context
                         )
                     if image_context:
                         # Photo Q&A does not need a reminder/image-generation tool.
-                        # Use a plain Groq completion with Gemini's extracted visual evidence.
+                        # Use a plain Groq completion with the extracted visual evidence.
                         answer = answer_from_visual_evidence(
                             user_question=clean_prompt,
                             visual_evidence=image_context,
