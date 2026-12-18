@@ -2220,39 +2220,59 @@ def describe_attached_images(client, attachments, language="English"):
 
 
 def answer_from_visual_evidence(user_question, visual_evidence, language="English", name=""):
-    """Answer photo questions with Groq text completion, without invoking agent tools.
-
-    Careloop's vision component has already inspected the image in describe_attached_images(). A tool call is
-    unnecessary for visual Q&A; omitting tools/tool_choice also avoids Groq's HTTP 400
-    error when a tool is marked required but the model returns a normal answer.
-    """
+    """Answer photo questions from extracted evidence using Groq text completion."""
     groq_client = get_groq_client()
     if groq_client is None:
         raise RuntimeError("GROQ_API_KEY is missing. Add it in Streamlit Cloud → Settings → Secrets.")
-    system_message = (
+
+    prompt = (
         "You are Careloop. Answer the user's question using the visual evidence extracted "
-        "from their attached photo by Careloop's vision component. The photo has "
-        "already been inspected; do not claim you cannot see or access it. Read and solve "
-        "visible worksheet questions accurately. If text is unclear or missing from the "
-        "evidence, say exactly what is unclear rather than guessing. Show steps when useful. "
-        f"Reply in {language}. User display name: {name or 'there'}. Be concise and helpful."
+        "from their attached photo by Careloop's vision component. The photo has already "
+        "been inspected; do not claim you cannot see or access it. Read and solve visible "
+        "worksheet questions accurately. If text is unclear or missing from the evidence, "
+        "say exactly what is unclear rather than guessing. Show steps when useful. "
+        f"Reply in {language}. User display name: {name or 'there'}. Be concise and helpful.\n\n"
+        "USER QUESTION:\n" + str(user_question).strip()
+        + "\n\nVISUAL EVIDENCE FROM ATTACHED PHOTO:\n"
+        + str(visual_evidence).strip()
+        + "\n\nGive the final answer directly. Do not output internal reasoning."
     )
-    response = groq_client.chat.completions.create(
-        model=GROQ_MODEL,
-        messages=[
-            {"role": "system", "content": system_message},
-            {"role": "user", "content": (
-                "User's question:\n" + str(user_question).strip()
-                + "\n\n[VISUAL EVIDENCE FROM ATTACHED PHOTO]\n"
-                + str(visual_evidence).strip()
-            )},
-        ],
-        max_completion_tokens=1200,
-        temperature=0.2,
-    )
-    answer = (response.choices[0].message.content or "").strip()
+    try:
+        response = groq_client.chat.completions.create(
+            model=GROQ_MODEL,
+            messages=[{"role": "user", "content": prompt}],
+            max_completion_tokens=1800,
+            temperature=0.2,
+            include_reasoning=False,
+        )
+    except Exception as exc:
+        raise RuntimeError(
+            f"Groq could not generate the photo answer ({type(exc).__name__}: {exc})."
+        ) from exc
+
+    choice = response.choices[0] if getattr(response, "choices", None) else None
+    message = getattr(choice, "message", None) if choice else None
+    raw_content = getattr(message, "content", None) if message else None
+    if isinstance(raw_content, str):
+        answer = raw_content.strip()
+    elif isinstance(raw_content, list):
+        answer = "\n".join(
+            str(part.get("text", "")) for part in raw_content
+            if isinstance(part, dict) and part.get("text")
+        ).strip()
+    else:
+        answer = ""
+
     if not answer:
-        raise RuntimeError("Careloop could not produce an answer from the photo. Please try again.")
+        finish_reason = getattr(choice, "finish_reason", "unknown") if choice else "no_choice"
+        refusal = getattr(message, "refusal", None) if message else None
+        detail = f"finish_reason={finish_reason}"
+        if refusal:
+            detail += f"; refusal={refusal}"
+        raise RuntimeError(
+            "Groq returned no user-facing answer for the photo (" + detail + "). "
+            "The photo may have been read, but the answer-generation request returned no text."
+        )
     return answer
 
 
