@@ -2243,7 +2243,6 @@ def answer_from_visual_evidence(user_question, visual_evidence, language="Englis
             messages=[{"role": "user", "content": prompt}],
             max_completion_tokens=1800,
             temperature=0.2,
-            include_reasoning=False,
         )
     except Exception as exc:
         raise RuntimeError(
