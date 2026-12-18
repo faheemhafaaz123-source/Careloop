@@ -2220,7 +2220,12 @@ def describe_attached_images(client, attachments, language="English"):
 
 
 def answer_from_visual_evidence(user_question, visual_evidence, language="English", name=""):
-    """Answer photo questions from extracted evidence using Groq text completion."""
+    """Answer photo questions from extracted evidence using Groq text completion.
+
+    GPT-OSS can spend much of a small completion budget on reasoning before it
+    emits user-facing text. Use a larger budget, then fall back to Qwen 3.8,
+    whose Groq default disables reasoning and is suitable for concise answers.
+    """
     groq_client = get_groq_client()
     if groq_client is None:
         raise RuntimeError("GROQ_API_KEY is missing. Add it in Streamlit Cloud → Settings → Secrets.")
@@ -2237,42 +2242,73 @@ def answer_from_visual_evidence(user_question, visual_evidence, language="Englis
         + str(visual_evidence).strip()
         + "\n\nGive the final answer directly. Do not output internal reasoning."
     )
+
+    errors = []
+    # First try the app's configured Groq model with enough room for reasoning
+    # and the actual answer. Do not use include_reasoning: older SDK versions reject it.
     try:
         response = groq_client.chat.completions.create(
             model=GROQ_MODEL,
             messages=[{"role": "user", "content": prompt}],
-            max_completion_tokens=1800,
+            max_completion_tokens=8192,
             temperature=0.2,
         )
-    except Exception as exc:
-        raise RuntimeError(
-            f"Groq could not generate the photo answer ({type(exc).__name__}: {exc})."
-        ) from exc
-
-    choice = response.choices[0] if getattr(response, "choices", None) else None
-    message = getattr(choice, "message", None) if choice else None
-    raw_content = getattr(message, "content", None) if message else None
-    if isinstance(raw_content, str):
-        answer = raw_content.strip()
-    elif isinstance(raw_content, list):
-        answer = "\n".join(
-            str(part.get("text", "")) for part in raw_content
-            if isinstance(part, dict) and part.get("text")
-        ).strip()
-    else:
-        answer = ""
-
-    if not answer:
+        choice = response.choices[0] if getattr(response, "choices", None) else None
+        message = getattr(choice, "message", None) if choice else None
+        raw_content = getattr(message, "content", None) if message else None
+        if isinstance(raw_content, str):
+            answer = raw_content.strip()
+        elif isinstance(raw_content, list):
+            answer = "\n".join(
+                str(part.get("text", "")) for part in raw_content
+                if isinstance(part, dict) and part.get("text")
+            ).strip()
+        else:
+            answer = ""
+        if answer:
+            return answer
         finish_reason = getattr(choice, "finish_reason", "unknown") if choice else "no_choice"
-        refusal = getattr(message, "refusal", None) if message else None
-        detail = f"finish_reason={finish_reason}"
-        if refusal:
-            detail += f"; refusal={refusal}"
-        raise RuntimeError(
-            "Groq returned no user-facing answer for the photo (" + detail + "). "
-            "The photo may have been read, but the answer-generation request returned no text."
+        usage = getattr(response, "usage", None)
+        details = getattr(usage, "completion_tokens_details", None) if usage else None
+        reasoning_tokens = getattr(details, "reasoning_tokens", None) if details else None
+        errors.append(
+            f"{GROQ_MODEL} returned no text (finish_reason={finish_reason}, "
+            f"reasoning_tokens={reasoning_tokens})"
         )
-    return answer
+    except Exception as exc:
+        errors.append(f"{GROQ_MODEL}: {type(exc).__name__}: {exc}")
+
+    # Qwen 3.8 27B uses no reasoning by default on Groq, preserving its output
+    # budget for the user-facing answer. This is a text-only completion.
+    try:
+        response = groq_client.chat.completions.create(
+            model="qwen/qwen3.8-27b",
+            messages=[{"role": "user", "content": prompt}],
+            max_completion_tokens=2048,
+            temperature=0.2,
+        )
+        choice = response.choices[0] if getattr(response, "choices", None) else None
+        message = getattr(choice, "message", None) if choice else None
+        raw_content = getattr(message, "content", None) if message else None
+        if isinstance(raw_content, str):
+            answer = raw_content.strip()
+        elif isinstance(raw_content, list):
+            answer = "\n".join(
+                str(part.get("text", "")) for part in raw_content
+                if isinstance(part, dict) and part.get("text")
+            ).strip()
+        else:
+            answer = ""
+        if answer:
+            return answer
+        finish_reason = getattr(choice, "finish_reason", "unknown") if choice else "no_choice"
+        errors.append(f"qwen/qwen3.8-27b returned no text (finish_reason={finish_reason})")
+    except Exception as exc:
+        errors.append(f"qwen/qwen3.8-27b: {type(exc).__name__}: {exc}")
+
+    raise RuntimeError(
+        "Careloop could not generate a user-facing photo answer. " + " | ".join(errors)
+    )
 
 
 def companion_page(client):
