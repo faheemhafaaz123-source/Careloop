@@ -2253,18 +2253,12 @@ def companion_page(client):
                     st.image(attachment["data"], caption=attachment["name"], use_container_width=True)
                 else:
                     st.caption("📎 " + attachment["name"])
-        add_col, discard_col = st.columns(2)
-        with add_col:
-            if st.button("Add to chat", key=f"confirm_add_attachments_{upload_version}", use_container_width=True):
-                st.session_state.pending_chat_attachments.extend(staged)
-                st.session_state.staged_chat_attachments = []
-                st.session_state.chat_attachment_widget_version += 1
-                st.rerun()
-        with discard_col:
-            if st.button("Discard preview", key=f"discard_preview_{upload_version}", use_container_width=True):
-                st.session_state.staged_chat_attachments = []
-                st.session_state.chat_attachment_widget_version += 1
-                st.rerun()
+        # Keep the image in preview state. The Send button below submits this
+        # image together with the text; no separate Add to chat click is needed.
+        if st.button("Remove preview", key=f"discard_preview_{upload_version}", use_container_width=True):
+            st.session_state.staged_chat_attachments = []
+            st.session_state.chat_attachment_widget_version += 1
+            st.rerun()
 
     pending = st.session_state.pending_chat_attachments
     if pending:
@@ -2289,9 +2283,14 @@ def companion_page(client):
         )
         send_clicked = st.button("Send  ➤", key=f"send_chat_message_{upload_version}", use_container_width=True)
 
-    if send_clicked and (prompt.strip() or st.session_state.pending_chat_attachments):
+    if send_clicked and (prompt.strip() or st.session_state.pending_chat_attachments or st.session_state.staged_chat_attachments):
         clean_prompt = prompt.strip()
-        attachments_to_send = list(st.session_state.pending_chat_attachments)
+        # ChatGPT-style composer: both previewed (staged) and already-attached
+        # files are sent with the typed message in one action.
+        attachments_to_send = (
+            list(st.session_state.pending_chat_attachments)
+            + list(st.session_state.staged_chat_attachments)
+        )
         st.session_state.chat_prompt_widget_version += 1
         display_text = clean_prompt or ("Sent " + ("a photo" if any(a["mime"].startswith("image/") for a in attachments_to_send) else "an attachment"))
         add_chat_message("user", display_text)
@@ -2300,6 +2299,7 @@ def companion_page(client):
         # Other file types remain display/download only. Firestore currently stores text only.
         st.session_state.chat_history[-1]["attachments"] = attachments_to_send
         st.session_state.pending_chat_attachments = []
+        st.session_state.staged_chat_attachments = []
         st.session_state.chat_attachment_widget_version += 1
         if clean_prompt:
             with st.spinner("Careloop is creating your picture..." if is_image_generation_request(clean_prompt) else tr("thinking")):
@@ -2348,7 +2348,7 @@ def companion_page(client):
                     st.error(error_message)
         st.rerun()
 
-    st.caption("Photos appear in the chat and are analysed when you ask a question about them. Other files appear as attachments but are not analysed. Attachments remain in the active session; saved chat history stores message text only.")
+    st.caption("Choose a photo, preview it, type your question, and press Send once. The previewed photo and message are submitted together. Other files appear as attachments but are not analysed. Attachments remain in the active session; saved chat history stores message text only.")
 
     # Keep the original one-shot recording workflow available as a fallback.
     with st.expander("Use one-time voice recording instead"):
