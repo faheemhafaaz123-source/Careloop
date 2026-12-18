@@ -2160,23 +2160,12 @@ def answer_from_visual_evidence(user_question, visual_evidence, language="Englis
                 + str(visual_evidence).strip()
             )},
         ],
-        # GPT-OSS can spend its completion budget on reasoning before producing
-        # visible text. Keep reasoning effort low and explicitly request only the
-        # final answer so worksheet/photo replies are not returned as empty strings.
-        max_completion_tokens=4096,
+        max_completion_tokens=1200,
         temperature=0.2,
-        reasoning_effort="low",
-        include_reasoning=False,
     )
-    choice = response.choices[0] if response.choices else None
-    answer = (getattr(getattr(choice, "message", None), "content", None) or "").strip()
+    answer = (response.choices[0].message.content or "").strip()
     if not answer:
-        finish_reason = getattr(choice, "finish_reason", "unknown") if choice else "no_choices"
-        raise RuntimeError(
-            "Groq returned no visible answer for the photo (finish reason: "
-            + str(finish_reason)
-            + "). Please retry once; if it repeats, check the Streamlit Cloud logs."
-        )
+        raise RuntimeError("Careloop could not produce an answer from the photo. Please try again.")
     return answer
 
 
