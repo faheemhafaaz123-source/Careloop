@@ -2124,6 +2124,43 @@ def describe_attached_images(client, attachments, language="English"):
     return analysis
 
 
+def answer_from_visual_evidence(user_question, visual_evidence, language="English", name=""):
+    """Answer photo questions with Groq text completion, without invoking agent tools.
+
+    Gemini has already inspected the image in describe_attached_images(). A tool call is
+    unnecessary for visual Q&A; omitting tools/tool_choice also avoids Groq's HTTP 400
+    error when a tool is marked required but the model returns a normal answer.
+    """
+    groq_client = get_groq_client()
+    if groq_client is None:
+        raise RuntimeError("GROQ_API_KEY is missing. Add it in Streamlit Cloud → Settings → Secrets.")
+    system_message = (
+        "You are Careloop. Answer the user's question using the visual evidence extracted "
+        "from their attached photo by Careloop's Gemini vision component. The photo has "
+        "already been inspected; do not claim you cannot see or access it. Read and solve "
+        "visible worksheet questions accurately. If text is unclear or missing from the "
+        "evidence, say exactly what is unclear rather than guessing. Show steps when useful. "
+        f"Reply in {language}. User display name: {name or 'there'}. Be concise and helpful."
+    )
+    response = groq_client.chat.completions.create(
+        model=GROQ_MODEL,
+        messages=[
+            {"role": "system", "content": system_message},
+            {"role": "user", "content": (
+                "User's question:\n" + str(user_question).strip()
+                + "\n\n[VISUAL EVIDENCE FROM ATTACHED PHOTO]\n"
+                + str(visual_evidence).strip()
+            )},
+        ],
+        max_completion_tokens=1200,
+        temperature=0.2,
+    )
+    answer = (response.choices[0].message.content or "").strip()
+    if not answer:
+        raise RuntimeError("Careloop could not produce an answer from the photo. Please try again.")
+    return answer
+
+
 def companion_page(client):
     st.markdown("## 💬 " + tr("companion"))
     st.caption(tr("chat_caption"))
@@ -2148,31 +2185,19 @@ def companion_page(client):
             if item.get("attachments"):
                 _render_chat_attachments(item["attachments"], f"history_{message_index}")
 
-    # ChatGPT-style attachment composer. Image attachments are passed through
-    # Gemini vision before the agent responds; other files remain display/download only.
+    # Attachment selection is staged separately so the user can preview an image,
+    # type a question, and only then add the image to the message composer.
     st.session_state.setdefault("pending_chat_attachments", [])
+    st.session_state.setdefault("staged_chat_attachments", [])
     st.session_state.setdefault("chat_attachment_widget_version", 0)
+    st.session_state.setdefault("chat_prompt_widget_version", 0)
     upload_version = st.session_state.chat_attachment_widget_version
-
-    pending = st.session_state.pending_chat_attachments
-    if pending:
-        st.markdown("**Attachments ready to send**")
-        preview_cols = st.columns(min(len(pending), 4))
-        for i, attachment in enumerate(pending):
-            with preview_cols[i % len(preview_cols)]:
-                if attachment["mime"].startswith("image/"):
-                    st.image(attachment["data"], caption=attachment["name"], use_container_width=True)
-                else:
-                    st.caption("📎 " + attachment["name"])
-        if st.button("Remove all attachments", key=f"remove_pending_{upload_version}"):
-            st.session_state.pending_chat_attachments = []
-            st.session_state.chat_attachment_widget_version += 1
-            st.rerun()
+    prompt_version = st.session_state.chat_prompt_widget_version
 
     composer_left, composer_right = st.columns([0.13, 0.87], vertical_alignment="bottom")
     with composer_left:
-        with st.popover("＋", help="Add a photo or file"):
-            st.caption("Add to your message")
+        with st.popover("＋", help="Choose a photo or file"):
+            st.caption("Choose an image or file to preview")
             choice = st.radio(
                 "Attachment type", ["Camera", "Photos", "Files"],
                 horizontal=False, label_visibility="collapsed",
@@ -2192,11 +2217,12 @@ def companion_page(client):
                     "Choose files", type=["pdf", "txt", "doc", "docx", "csv", "xlsx", "pptx", "zip"],
                     accept_multiple_files=True, key=f"chat_files_{upload_version}",
                 ) or []
-            if st.button("Add to chat", key=f"add_attachments_{upload_version}", use_container_width=True):
+
+            if st.button("Preview selection", key=f"preview_attachments_{upload_version}", use_container_width=True):
                 additions = []
                 if isinstance(captured, dict) and captured.get("data_url", "").startswith("data:image/"):
                     try:
-                        header, encoded = captured["data_url"].split(",", 1)
+                        _header, encoded = captured["data_url"].split(",", 1)
                         image_data = base64.b64decode(encoded)
                         if image_data:
                             additions.append({
@@ -2211,22 +2237,62 @@ def companion_page(client):
                     if item:
                         additions.append(item)
                 if additions:
-                    st.session_state.pending_chat_attachments.extend(additions)
+                    st.session_state.staged_chat_attachments = additions
                     st.session_state.chat_attachment_widget_version += 1
                     st.rerun()
                 else:
                     st.info("Choose or capture something first.")
 
+    staged = st.session_state.staged_chat_attachments
+    if staged:
+        st.markdown("**Image/file preview — your message is not sent yet**")
+        preview_cols = st.columns(min(len(staged), 4))
+        for i, attachment in enumerate(staged):
+            with preview_cols[i % len(preview_cols)]:
+                if str(attachment.get("mime", "")).startswith("image/"):
+                    st.image(attachment["data"], caption=attachment["name"], use_container_width=True)
+                else:
+                    st.caption("📎 " + attachment["name"])
+        add_col, discard_col = st.columns(2)
+        with add_col:
+            if st.button("Add to chat", key=f"confirm_add_attachments_{upload_version}", use_container_width=True):
+                st.session_state.pending_chat_attachments.extend(staged)
+                st.session_state.staged_chat_attachments = []
+                st.session_state.chat_attachment_widget_version += 1
+                st.rerun()
+        with discard_col:
+            if st.button("Discard preview", key=f"discard_preview_{upload_version}", use_container_width=True):
+                st.session_state.staged_chat_attachments = []
+                st.session_state.chat_attachment_widget_version += 1
+                st.rerun()
+
+    pending = st.session_state.pending_chat_attachments
+    if pending:
+        st.markdown("**Ready to send with your message**")
+        pending_cols = st.columns(min(len(pending), 4))
+        for i, attachment in enumerate(pending):
+            with pending_cols[i % len(pending_cols)]:
+                if str(attachment.get("mime", "")).startswith("image/"):
+                    st.image(attachment["data"], caption=attachment["name"], use_container_width=True)
+                else:
+                    st.caption("📎 " + attachment["name"])
+        if st.button("Remove all attached files", key=f"remove_pending_{upload_version}"):
+            st.session_state.pending_chat_attachments = []
+            st.session_state.chat_attachment_widget_version += 1
+            st.rerun()
+
     with composer_right:
         prompt = st.text_area(
-            "Message Careloop", height=78, key=f"typed_prompt_{upload_version}",
-            placeholder="Message Careloop…", label_visibility="collapsed",
+            "Message Careloop", height=78, key=f"typed_prompt_{prompt_version}",
+            placeholder="Type your question here — you can do this while the image preview is showing…",
+            label_visibility="collapsed",
         )
         send_clicked = st.button("Send  ➤", key=f"send_chat_message_{upload_version}", use_container_width=True)
 
     if send_clicked and (prompt.strip() or st.session_state.pending_chat_attachments):
         clean_prompt = prompt.strip()
         attachments_to_send = list(st.session_state.pending_chat_attachments)
+        st.session_state.chat_prompt_widget_version += 1
         display_text = clean_prompt or ("Sent " + ("a photo" if any(a["mime"].startswith("image/") for a in attachments_to_send) else "an attachment"))
         add_chat_message("user", display_text)
         # Attachment bytes are held for this active session and rendered inline.
@@ -2253,15 +2319,25 @@ def companion_page(client):
                             + "Treat it as the available visual evidence and answer the user's question using it.\n"
                             + image_context
                         )
-                    answer = careloop_agent(
-                        client=client,
-                        user_prompt=agent_prompt,
-                        user_email=st.session_state.user["email"],
-                        language=st.session_state.language,
-                        name=st.session_state.user["name"],
-                        history=st.session_state.chat_history[:-1],
-                        voice_mode=False,
-                    )
+                    if image_context:
+                        # Photo Q&A does not need a reminder/image-generation tool.
+                        # Use a plain Groq completion with Gemini's extracted visual evidence.
+                        answer = answer_from_visual_evidence(
+                            user_question=clean_prompt,
+                            visual_evidence=image_context,
+                            language=st.session_state.language,
+                            name=st.session_state.user["name"],
+                        )
+                    else:
+                        answer = careloop_agent(
+                            client=client,
+                            user_prompt=agent_prompt,
+                            user_email=st.session_state.user["email"],
+                            language=st.session_state.language,
+                            name=st.session_state.user["name"],
+                            history=st.session_state.chat_history[:-1],
+                            voice_mode=False,
+                        )
                     generated_image = st.session_state.pop("agent_generated_image_bytes", None)
                     add_chat_message("assistant", answer, image_bytes=generated_image)
                     st.session_state.last_reply = answer
