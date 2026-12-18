@@ -92,6 +92,14 @@ with open(os.path.join(CAMERA_COMPONENT_DIR, "index.html"), "w", encoding="utf-8
     _camera_file.write(_CAMERA_COMPONENT_HTML)
 CARELOOP_CAMERA_COMPONENT = components.declare_component("careloop_camera", path=CAMERA_COMPONENT_DIR)
 
+# Unified ChatGPT-like composer: thumbnail previews and message share one Send action.
+CHAT_COMPOSER_DIR = os.path.join(BASE_DIR, "careloop_chat_composer")
+os.makedirs(CHAT_COMPOSER_DIR, exist_ok=True)
+_CHAT_COMPOSER_HTML = '<!doctype html>\n<html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><style>\n*{box-sizing:border-box}body{margin:0;font-family:system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;color:var(--text-color,#222)}\n.shell{border:1px solid var(--border-color,#d9d9df);border-radius:22px;padding:10px 12px;background:var(--secondary-background-color,#fff);box-shadow:0 1px 3px #0000000a}.previews{display:flex;gap:9px;flex-wrap:wrap;padding:2px 2px 10px}.thumb{position:relative;width:76px;height:76px;border-radius:12px;overflow:hidden;background:#8882;flex:none;border:1px solid #8884}.thumb img{width:100%;height:100%;object-fit:cover}.thumb .file{font-size:11px;padding:8px;overflow-wrap:anywhere}.remove{position:absolute;right:4px;top:4px;width:21px;height:21px;border:0;border-radius:50%;background:#222c;color:white;font-size:15px;cursor:pointer}.row{display:flex;align-items:flex-end;gap:9px}.plus{width:36px;height:36px;flex:none;border:0;border-radius:50%;font-size:24px;background:transparent;color:var(--text-color,#222);cursor:pointer}.message{flex:1;min-width:0;resize:none;border:0;outline:0;background:transparent;color:var(--text-color,#222);font:15px/1.45 system-ui,sans-serif;min-height:38px;max-height:140px;padding:8px 2px}.send{width:38px;height:38px;border:0;border-radius:50%;background:#171717;color:white;font-size:21px;cursor:pointer;flex:none}.send:disabled{opacity:.35;cursor:default}.menu{display:none;position:absolute;bottom:54px;left:0;background:var(--secondary-background-color,#fff);border:1px solid var(--border-color,#ddd);border-radius:14px;padding:6px;box-shadow:0 8px 28px #0002;z-index:10;min-width:170px}.menu button{display:block;width:100%;text-align:left;padding:11px;border:0;border-radius:9px;background:transparent;color:var(--text-color,#222);font-size:14px;cursor:pointer}.menu button:hover{background:#8882}.left{position:relative}.hint{font-size:11px;color:var(--secondary-text-color,#777);padding:6px 4px 0}\n</style></head><body>\n<div class="shell"><div id="previews" class="previews" style="display:none"></div><div class="row"><div class="left"><button class="plus" id="plus" title="Add photos or files" type="button">＋</button><div class="menu" id="menu"><button id="camera" type="button">📷 Camera</button><button id="photos" type="button">▧ Photos</button><button id="files" type="button">📎 Files</button></div></div><textarea id="message" class="message" rows="1" placeholder="Message Careloop…"></textarea><button class="send" id="send" type="button" title="Send">↑</button></div></div><div class="hint" id="hint"></div>\n<input id="cameraInput" type="file" accept="image/*" capture="environment" hidden><input id="photoInput" type="file" accept="image/*" multiple hidden><input id="fileInput" type="file" accept=".pdf,.txt,.doc,.docx,.csv,.xlsx,.pptx,.zip" multiple hidden>\n<script>\nconst $=id=>document.getElementById(id),picked=[];let busy=false;\nfunction resize(){const t=$(\'message\');t.style.height=\'auto\';t.style.height=Math.min(t.scrollHeight,140)+\'px\'}\nfunction render(){const box=$(\'previews\');box.innerHTML=\'\';box.style.display=picked.length?\'flex\':\'none\';picked.forEach((f,i)=>{const d=document.createElement(\'div\');d.className=\'thumb\';if(f.mime.startsWith(\'image/\')){const im=document.createElement(\'img\');im.src=\'data:\'+f.mime+\';base64,\'+f.data;d.appendChild(im)}else{const lab=document.createElement(\'div\');lab.className=\'file\';lab.textContent=f.name;d.appendChild(lab)}const x=document.createElement(\'button\');x.className=\'remove\';x.textContent=\'×\';x.onclick=()=>{picked.splice(i,1);render()};d.appendChild(x);box.appendChild(d)});$(\'hint\').textContent=picked.length?picked.length+\' attachment\'+(picked.length===1?\'\':\'s\')+\' ready\':\'\';$(\'send\').disabled=busy||(!$(\'message\').value.trim()&&!picked.length)}\nfunction choose(input){input.onchange=async()=>{for(const file of Array.from(input.files||[])){if(file.size>8*1024*1024){$(\'hint\').textContent=file.name+\' is over 8 MB. Choose a smaller file.\';continue}const data=await new Promise((resolve,reject)=>{const r=new FileReader();r.onload=()=>resolve(String(r.result).split(\',\')[1]||\'\');r.onerror=reject;r.readAsDataURL(file)});picked.push({name:file.name,mime:file.type||\'application/octet-stream\',data})}input.value=\'\';render()}}\nchoose($(\'cameraInput\'));choose($(\'photoInput\'));choose($(\'fileInput\'));$(\'plus\').onclick=()=>{$(\'menu\').style.display=$(\'menu\').style.display===\'block\'?\'none\':\'block\'};$(\'camera\').onclick=()=>{$(\'menu\').style.display=\'none\';$(\'cameraInput\').click()};$(\'photos\').onclick=()=>{$(\'menu\').style.display=\'none\';$(\'photoInput\').click()};$(\'files\').onclick=()=>{$(\'menu\').style.display=\'none\';$(\'fileInput\').click()};$(\'message\').addEventListener(\'input\',()=>{resize();render()});$(\'message\').addEventListener(\'keydown\',e=>{if(e.key===\'Enter\'&&!e.shiftKey){e.preventDefault();submit()}});\nfunction submit(){const text=$(\'message\').value.trim();if(busy||(!text&&!picked.length))return;busy=true;$(\'send\').disabled=true;$(\'send\').textContent=\'…\';window.parent.postMessage({isStreamlitMessage:true,type:\'streamlit:setComponentValue\',value:{send:true,text:text,attachments:picked}},\'*\')}$(\'send\').onclick=submit;window.parent.postMessage({isStreamlitMessage:true,type:\'streamlit:componentReady\',apiVersion:1},\'*\');window.parent.postMessage({isStreamlitMessage:true,type:\'streamlit:setFrameHeight\',height:150},\'*\');render();\n</script></body></html>'
+with open(os.path.join(CHAT_COMPOSER_DIR, "index.html"), "w", encoding="utf-8") as _composer_file:
+    _composer_file.write(_CHAT_COMPOSER_HTML)
+CARELOOP_CHAT_COMPOSER = components.declare_component("careloop_chat_composer", path=CHAT_COMPOSER_DIR)
+
 # Browser speech-recognition locale mapping. Unsupported/unknown choices fall back to English (India).
 SPEECH_LOCALES = {
     "English": "en-IN", "Kannada": "kn-IN", "Hindi": "hi-IN", "Tamil": "ta-IN",
@@ -2185,112 +2193,30 @@ def companion_page(client):
             if item.get("attachments"):
                 _render_chat_attachments(item["attachments"], f"history_{message_index}")
 
-    # Attachment selection is staged separately so the user can preview an image,
-    # type a question, and only then add the image to the message composer.
-    st.session_state.setdefault("pending_chat_attachments", [])
-    st.session_state.setdefault("staged_chat_attachments", [])
-    st.session_state.setdefault("chat_attachment_widget_version", 0)
+    # Unified browser composer: choose camera/photos/files, preview thumbnails, type, and send once.
     st.session_state.setdefault("chat_prompt_widget_version", 0)
-    upload_version = st.session_state.chat_attachment_widget_version
-    prompt_version = st.session_state.chat_prompt_widget_version
+    composer_result = CARELOOP_CHAT_COMPOSER(
+        key=f"careloop_unified_composer_{st.session_state.chat_prompt_widget_version}",
+        default=None,
+    )
+    send_clicked = isinstance(composer_result, dict) and composer_result.get("send") is True
+    prompt = str(composer_result.get("text", "")) if send_clicked else ""
+    attachments_to_send = []
+    if send_clicked:
+        for item in composer_result.get("attachments", []) or []:
+            try:
+                raw = base64.b64decode(str(item.get("data", "")), validate=True)
+                if raw:
+                    attachments_to_send.append({
+                        "name": str(item.get("name", "Attachment")),
+                        "mime": str(item.get("mime", "application/octet-stream")),
+                        "data": raw,
+                    })
+            except Exception:
+                st.warning("One attachment could not be read. Please select it again.")
 
-    composer_left, composer_right = st.columns([0.13, 0.87], vertical_alignment="bottom")
-    with composer_left:
-        with st.popover("＋", help="Choose a photo or file"):
-            st.caption("Choose an image or file to preview")
-            choice = st.radio(
-                "Attachment type", ["Camera", "Photos", "Files"],
-                horizontal=False, label_visibility="collapsed",
-                key=f"attachment_choice_{upload_version}",
-            )
-            captured = None
-            selected_files = []
-            if choice == "Camera":
-                captured = CARELOOP_CAMERA_COMPONENT(key=f"chat_camera_{upload_version}", default=None)
-            elif choice == "Photos":
-                selected_files = st.file_uploader(
-                    "Choose photos", type=["png", "jpg", "jpeg", "webp", "gif"],
-                    accept_multiple_files=True, key=f"chat_photos_{upload_version}",
-                ) or []
-            else:
-                selected_files = st.file_uploader(
-                    "Choose files", type=["pdf", "txt", "doc", "docx", "csv", "xlsx", "pptx", "zip"],
-                    accept_multiple_files=True, key=f"chat_files_{upload_version}",
-                ) or []
-
-            if st.button("Preview selection", key=f"preview_attachments_{upload_version}", use_container_width=True):
-                additions = []
-                if isinstance(captured, dict) and captured.get("data_url", "").startswith("data:image/"):
-                    try:
-                        _header, encoded = captured["data_url"].split(",", 1)
-                        image_data = base64.b64decode(encoded)
-                        if image_data:
-                            additions.append({
-                                "name": captured.get("name", "Camera photo.jpg"),
-                                "mime": captured.get("mime", "image/jpeg"),
-                                "data": image_data,
-                            })
-                    except Exception:
-                        st.warning("The camera photo could not be read. Please retake it.")
-                for uploaded in selected_files:
-                    item = _chat_attachment_bytes(uploaded)
-                    if item:
-                        additions.append(item)
-                if additions:
-                    st.session_state.staged_chat_attachments = additions
-                    st.session_state.chat_attachment_widget_version += 1
-                    st.rerun()
-                else:
-                    st.info("Choose or capture something first.")
-
-    staged = st.session_state.staged_chat_attachments
-    if staged:
-        st.markdown("**Image/file preview — your message is not sent yet**")
-        preview_cols = st.columns(min(len(staged), 4))
-        for i, attachment in enumerate(staged):
-            with preview_cols[i % len(preview_cols)]:
-                if str(attachment.get("mime", "")).startswith("image/"):
-                    st.image(attachment["data"], caption=attachment["name"], use_container_width=True)
-                else:
-                    st.caption("📎 " + attachment["name"])
-        # Keep the image in preview state. The Send button below submits this
-        # image together with the text; no separate Add to chat click is needed.
-        if st.button("Remove preview", key=f"discard_preview_{upload_version}", use_container_width=True):
-            st.session_state.staged_chat_attachments = []
-            st.session_state.chat_attachment_widget_version += 1
-            st.rerun()
-
-    pending = st.session_state.pending_chat_attachments
-    if pending:
-        st.markdown("**Ready to send with your message**")
-        pending_cols = st.columns(min(len(pending), 4))
-        for i, attachment in enumerate(pending):
-            with pending_cols[i % len(pending_cols)]:
-                if str(attachment.get("mime", "")).startswith("image/"):
-                    st.image(attachment["data"], caption=attachment["name"], use_container_width=True)
-                else:
-                    st.caption("📎 " + attachment["name"])
-        if st.button("Remove all attached files", key=f"remove_pending_{upload_version}"):
-            st.session_state.pending_chat_attachments = []
-            st.session_state.chat_attachment_widget_version += 1
-            st.rerun()
-
-    with composer_right:
-        prompt = st.text_area(
-            "Message Careloop", height=78, key=f"typed_prompt_{prompt_version}",
-            placeholder="Type your question here — you can do this while the image preview is showing…",
-            label_visibility="collapsed",
-        )
-        send_clicked = st.button("Send  ➤", key=f"send_chat_message_{upload_version}", use_container_width=True)
-
-    if send_clicked and (prompt.strip() or st.session_state.pending_chat_attachments or st.session_state.staged_chat_attachments):
+    if send_clicked and (prompt.strip() or attachments_to_send):
         clean_prompt = prompt.strip()
-        # ChatGPT-style composer: both previewed (staged) and already-attached
-        # files are sent with the typed message in one action.
-        attachments_to_send = (
-            list(st.session_state.pending_chat_attachments)
-            + list(st.session_state.staged_chat_attachments)
-        )
         st.session_state.chat_prompt_widget_version += 1
         display_text = clean_prompt or ("Sent " + ("a photo" if any(a["mime"].startswith("image/") for a in attachments_to_send) else "an attachment"))
         add_chat_message("user", display_text)
@@ -2298,9 +2224,6 @@ def companion_page(client):
         # Image attachments are analysed by Gemini Vision before their extracted evidence is sent to Groq.
         # Other file types remain display/download only. Firestore currently stores text only.
         st.session_state.chat_history[-1]["attachments"] = attachments_to_send
-        st.session_state.pending_chat_attachments = []
-        st.session_state.staged_chat_attachments = []
-        st.session_state.chat_attachment_widget_version += 1
         if clean_prompt:
             with st.spinner("Careloop is creating your picture..." if is_image_generation_request(clean_prompt) else tr("thinking")):
                 try:
@@ -2348,7 +2271,7 @@ def companion_page(client):
                     st.error(error_message)
         st.rerun()
 
-    st.caption("Choose a photo, preview it, type your question, and press Send once. The previewed photo and message are submitted together. Other files appear as attachments but are not analysed. Attachments remain in the active session; saved chat history stores message text only.")
+    st.caption("Attach a photo or file, type beside its thumbnail, and press Send once. Photos are analysed by Gemini; other files appear as downloadable attachments. Attachments remain in the active session; saved chat history stores message text only.")
 
     # Keep the original one-shot recording workflow available as a fallback.
     with st.expander("Use one-time voice recording instead"):
