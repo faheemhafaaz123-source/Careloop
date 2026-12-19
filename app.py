@@ -1845,11 +1845,11 @@ local emergency services or a qualified professional. Do not invent facts."""
 
 
 def generate_live_voice_reply(transcript, language, history, name):
-    """Fast, tool-free response path for ordinary Live Voice conversation.
+    """Generate a concise multilingual voice reply, with a non-streaming safety fallback.
 
-    Reminder and image-generation requests continue through careloop_agent().
-    For normal conversation, avoid the tool-schema planning round-trip and keep
-    the spoken response short so the browser can begin TTS sooner.
+    Some Groq/model responses can finish without emitting any delta.content tokens
+    (for example, when the completion budget is consumed before user-facing text).
+    In that case, retry once without streaming and with a larger output budget.
     """
     groq_client = get_groq_client()
     if groq_client is None:
@@ -1873,34 +1873,75 @@ Be accurate, warm, practical, and age-appropriate. Do not invent facts."""
 
     voice_llm_started = time.perf_counter()
     voice_first_token_seconds = None
-    stream = groq_client.chat.completions.create(
-        model=GROQ_MODEL,
-        messages=messages,
-        max_completion_tokens=120,
-        temperature=0.35,
-        stream=True,
-    )
+    last_finish_reason = None
     pieces = []
-    for chunk in stream:
-        choices = getattr(chunk, "choices", None) or []
-        if not choices:
-            continue
-        delta = getattr(choices[0], "delta", None)
-        token = getattr(delta, "content", None) if delta else None
-        if token:
-            if voice_first_token_seconds is None:
-                voice_first_token_seconds = round(time.perf_counter() - voice_llm_started, 3)
-            pieces.append(token)
-            partial = "".join(pieces).strip()
-            # Stop after the first complete sentence; Live Voice is optimized for
-            # conversational turn-taking, not long-form spoken answers.
-            if re.search(r"[.!?।]\s*$", partial) and len(partial) >= 12:
-                break
+    stream_error = None
+    try:
+        stream = groq_client.chat.completions.create(
+            model=GROQ_MODEL,
+            messages=messages,
+            max_completion_tokens=350,
+            temperature=0.35,
+            stream=True,
+        )
+        for chunk in stream:
+            choices = getattr(chunk, "choices", None) or []
+            if not choices:
+                continue
+            choice = choices[0]
+            finish = getattr(choice, "finish_reason", None)
+            if finish:
+                last_finish_reason = finish
+            delta = getattr(choice, "delta", None)
+            token = getattr(delta, "content", None) if delta else None
+            if token:
+                if voice_first_token_seconds is None:
+                    voice_first_token_seconds = round(time.perf_counter() - voice_llm_started, 3)
+                pieces.append(token)
+                partial = "".join(pieces).strip()
+                if re.search(r"[.!?।]\s*$", partial) and len(partial) >= 12:
+                    break
+    except Exception as exc:
+        # A transient streaming failure gets one ordinary completion attempt below.
+        stream_error = f"{type(exc).__name__}: {exc}"
+
     answer = "".join(pieces).strip()
+    used_fallback = False
+    if not answer:
+        used_fallback = True
+        fallback_started = time.perf_counter()
+        try:
+            response = groq_client.chat.completions.create(
+                model=GROQ_MODEL,
+                messages=messages,
+                max_completion_tokens=500,
+                temperature=0.35,
+                stream=False,
+            )
+            choices = getattr(response, "choices", None) or []
+            if choices:
+                message = getattr(choices[0], "message", None)
+                answer = str(getattr(message, "content", None) or "").strip()
+                last_finish_reason = getattr(choices[0], "finish_reason", None) or last_finish_reason
+        except Exception as exc:
+            fallback_error = f"{type(exc).__name__}: {exc}"
+        else:
+            fallback_error = None
+        st.session_state["live_voice_fallback_seconds"] = round(time.perf_counter() - fallback_started, 3)
+        if not answer:
+            details = []
+            if last_finish_reason:
+                details.append(f"finish_reason={last_finish_reason}")
+            if stream_error:
+                details.append(f"stream_error={stream_error}")
+            if fallback_error:
+                details.append(f"fallback_error={fallback_error}")
+            suffix = " (" + "; ".join(details) + ")" if details else ""
+            raise ValueError("Groq did not return any reply text after one retry" + suffix + ". Please try again.")
+
     st.session_state["live_voice_llm_first_token_seconds"] = voice_first_token_seconds
     st.session_state["live_voice_llm_total_seconds"] = round(time.perf_counter() - voice_llm_started, 3)
-    if not answer:
-        raise ValueError("Groq returned an empty live-voice response. Please try again.")
+    st.session_state["live_voice_used_fallback"] = used_fallback
     return answer
 
 
