@@ -3188,6 +3188,62 @@ def life_radar_page():
     metric_cols[2].metric("Due today", len(due_today))
     metric_cols[3].metric("Today's events", len(upcoming))
 
+    # Neural Radar Engine v1: transparent, deterministic task scoring.
+    # It uses only information the user entered; it does not infer availability.
+    priority_points = {"High": 45, "Medium": 30, "Low": 15}
+    radar_ranked = []
+    for task in open_tasks:
+        task_id, title, details, due_date, priority, status = task
+        days_left = (date.fromisoformat(due_date) - today).days
+        urgency_points = (
+            50 if days_left < 0 else
+            45 if days_left == 0 else
+            35 if days_left <= 2 else
+            25 if days_left <= 7 else
+            10 if days_left <= 14 else 0
+        )
+        score = min(100, priority_points.get(priority, 30) + urgency_points)
+        if days_left < 0:
+            reason = f"Overdue by {abs(days_left)} day(s)"
+            risk = "Overdue"
+        elif days_left == 0:
+            reason = "Deadline is today"
+            risk = "Due today"
+        elif days_left <= 2:
+            reason = f"Due in {days_left} day(s)"
+            risk = "At risk"
+        elif days_left <= 7:
+            reason = f"Due within {days_left} days"
+            risk = "Upcoming"
+        else:
+            reason = f"Due in {days_left} days"
+            risk = "Normal"
+        radar_ranked.append((score, days_left, priority, title, reason, risk, task_id))
+    radar_ranked.sort(key=lambda item: (-item[0], item[1], item[3].casefold()))
+
+    st.markdown("### 🧠 Neural Radar · Today's action plan")
+    st.caption("Tasks are ranked using your chosen priority and deadline. The score is a transparent rule-based estimate, not an AI prediction.")
+    if not radar_ranked:
+        st.success("You're clear: no open tasks need prioritising.")
+    else:
+        for rank, item in enumerate(radar_ranked[:5], start=1):
+            score, days_left, priority, title, reason, risk, task_id = item
+            with st.container(border=True):
+                plan_cols = st.columns([0.6, 4, 1.2])
+                plan_cols[0].markdown(f"**#{rank}**")
+                plan_cols[1].markdown(f"**{title}**")
+                plan_cols[1].caption(f"{reason} · {priority} priority")
+                plan_cols[2].metric("Radar score", score)
+                if risk in ("Overdue", "Due today"):
+                    st.warning(f"{risk}: consider handling this first.")
+                elif risk == "At risk":
+                    st.info("Coming due soon: plan time for this task.")
+    risk_tasks = [item for item in radar_ranked if item[5] in ("Overdue", "Due today", "At risk")]
+    if risk_tasks:
+        st.markdown("**Deadline watch**")
+        for item in risk_tasks:
+            st.write(f"- {item[3]} — {item[4]}.")
+
     if overdue:
         st.warning("Overdue tasks: " + ", ".join(t[1] for t in overdue[:5]))
 
