@@ -39,9 +39,36 @@ st.set_page_config(
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DB_PATH = os.path.join(BASE_DIR, "careloop.db")
 LOGO_PATH = os.path.join(BASE_DIR, "careloop_logo.jpeg")
-LIVE_VOICE_COMPONENT = components.declare_component(
-    "careloop_live_voice", path=os.path.join(BASE_DIR, "careloop_live_voice", "frontend")
-)
+# Live Voice uses short audio turns + Groq Whisper language detection. This avoids
+# pinning browser speech recognition to the app's selected language.
+LIVE_VOICE_DIR = os.path.join(BASE_DIR, "careloop_live_voice", "frontend")
+os.makedirs(LIVE_VOICE_DIR, exist_ok=True)
+_LIVE_VOICE_HTML = r'''<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+:root{color-scheme:light;font-family:Inter,system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}
+body{margin:0;padding:12px 4px;background:transparent;color:#241b3d}.panel{border:1px solid #e8e1fa;border-radius:20px;padding:18px;background:linear-gradient(135deg,#fff,#f8f5ff);box-shadow:0 8px 24px #402a7814}.top{display:flex;align-items:center;gap:10px}.orb{width:12px;height:12px;border-radius:50%;background:#a8a0b9;box-shadow:0 0 0 5px #eeeaf7}.orb.live{background:#20a56b;box-shadow:0 0 0 5px #dff5e9}h3{margin:0;font-size:17px}.status{margin:10px 0 14px;color:#6e6680;font-size:13px;min-height:18px}.transcript{min-height:48px;padding:12px 14px;border-radius:13px;background:#f0ecfa;color:#51476a;font-size:14px;line-height:1.45;overflow-wrap:anywhere}.buttons{display:flex;gap:10px;margin-top:15px;flex-wrap:wrap}button{border:0;border-radius:12px;padding:12px 18px;font-size:14px;font-weight:700;cursor:pointer}button:disabled{opacity:.45;cursor:not-allowed}#start{color:white;background:linear-gradient(90deg,#6544c3,#8b69dc)}#stop{color:#49366f;background:#e9e3f6}.hint{margin-top:12px;color:#817991;font-size:12px;line-height:1.5}
+</style></head><body><div class="panel"><div class="top"><span class="orb" id="orb"></span><h3>Careloop Live Voice</h3></div><div class="status" id="status">Ready. Press Start and allow microphone access.</div><div class="transcript" id="transcript">Your spoken words will appear here.</div><div class="buttons"><button id="start" type="button">🎙️ Start conversation</button><button id="stop" type="button" disabled>■ End conversation</button></div><div class="hint">Automatic language detection uses Groq Whisper. Speak naturally; pause briefly when you finish a sentence. Keep this page open.</div></div>
+<script>(()=>{
+ const send=(type,value)=>window.parent.postMessage({isStreamlitMessage:true,type,...value},"*");
+ const setValue=value=>send("streamlit:setComponentValue",{value,dataType:"json"});
+ const $=id=>document.getElementById(id), status=$('status'), transcript=$('transcript'), orb=$('orb'), startBtn=$('start'), stopBtn=$('stop');
+ let running=false, speaking=false, media=null, recorder=null, chunks=[], audioCtx=null, analyser=null, source=null, raf=0, silenceSince=0, speechStarted=false, lastReplyId="", currentLocale="en-IN", maxTimer=0;
+ function state(msg,active=running){status.textContent=msg;orb.classList.toggle('live',active)}
+ function id(){return 'a-'+Date.now().toString(36)+'-'+Math.random().toString(36).slice(2,8)}
+ function voiceFor(locale){const vs=speechSynthesis.getVoices();const base=(locale||'en-IN').split('-')[0].toLowerCase();return vs.find(v=>v.lang.toLowerCase()===locale.toLowerCase())||vs.find(v=>v.lang.toLowerCase().startsWith(base))||null}
+ function speak(text,locale){if(!text||!window.speechSynthesis){state('Speech output is unavailable in this browser.',running);return}speechSynthesis.cancel();const u=new SpeechSynthesisUtterance(text);u.lang=locale||currentLocale;u.rate=1.04;u.pitch=1;const v=voiceFor(u.lang);if(v)u.voice=v;u.onstart=()=>{speaking=true;state('Careloop is speaking…',true)};u.onend=()=>{speaking=false;if(running)beginRecording();else state('Conversation ended.',false)};u.onerror=()=>{speaking=false;if(running)beginRecording()};speechSynthesis.speak(u)}
+ function mimeType(){const opts=['audio/webm;codecs=opus','audio/webm','audio/mp4'];return opts.find(x=>window.MediaRecorder&&MediaRecorder.isTypeSupported(x))||''}
+ async function beginRecording(){if(!running||speaking)return;try{if(!media)media=await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:true,noiseSuppression:true,autoGainControl:true}});chunks=[];speechStarted=false;silenceSince=0;recorder=new MediaRecorder(media,mimeType()?{mimeType:mimeType()}:undefined);recorder.ondataavailable=e=>{if(e.data&&e.data.size)chunks.push(e.data)};recorder.onstop=async()=>{cancelAnimationFrame(raf);clearTimeout(maxTimer);if(!running)return;const blob=new Blob(chunks,{type:recorder.mimeType||'audio/webm'});if(blob.size<2500){beginRecording();return}state('Understanding your speech…',true);transcript.textContent='Processing your voice…';const reader=new FileReader();reader.onload=()=>{const data=String(reader.result).split(',')[1]||'';setValue({kind:'audio',id:id(),data,mime:blob.type||'audio/webm'})};reader.onerror=()=>{state('Could not read microphone audio. Try again.',true);beginRecording()};reader.readAsDataURL(blob)};recorder.start(250);state('Listening… speak now.',true);const tick=()=>{if(!running||!recorder||recorder.state!=='recording')return;const buf=new Uint8Array(analyser.fftSize);analyser.getByteTimeDomainData(buf);let sum=0;for(let i=0;i<buf.length;i++){const x=(buf[i]-128)/128;sum+=x*x}const rms=Math.sqrt(sum/buf.length);const now=Date.now();if(rms>0.018){speechStarted=true;silenceSince=0}else if(speechStarted){if(!silenceSince)silenceSince=now;if(now-silenceSince>1100){recorder.stop();return}}raf=requestAnimationFrame(tick)};source=audioCtx.createMediaStreamSource(media);analyser=audioCtx.createAnalyser();analyser.fftSize=1024;source.connect(analyser);tick();maxTimer=setTimeout(()=>{if(recorder&&recorder.state==='recording')recorder.stop()},15000)}catch(e){state('Microphone error: '+(e.message||e.name),false);running=false;startBtn.disabled=false;stopBtn.disabled=true}}
+ async function start(){try{if(!navigator.mediaDevices?.getUserMedia||!window.MediaRecorder){state('This browser does not support microphone recording. Try Chrome.',false);return}media=await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:true,noiseSuppression:true,autoGainControl:true}});audioCtx=new(window.AudioContext||window.webkitAudioContext)();await audioCtx.resume();running=true;startBtn.disabled=true;stopBtn.disabled=false;beginRecording()}catch(e){state('Microphone permission failed: '+(e.message||e.name),false)}}
+ function stop(){running=false;clearTimeout(maxTimer);cancelAnimationFrame(raf);if(recorder&&recorder.state==='recording'){recorder.onstop=null;try{recorder.stop()}catch(_){}}if(media)media.getTracks().forEach(t=>t.stop());media=null;if(audioCtx){audioCtx.close().catch(()=>{});audioCtx=null}if(window.speechSynthesis)speechSynthesis.cancel();speaking=false;startBtn.disabled=false;stopBtn.disabled=true;state('Conversation ended.',false)}
+ startBtn.onclick=start;stopBtn.onclick=stop;
+ function onRender(event){const a=event.detail||{};if(a.speech_lang)currentLocale=a.speech_lang;if(a.server_error){state(a.server_error,false);if(running&&!speaking)setTimeout(beginRecording,900)}if(a.reply_id&&a.reply_id!==lastReplyId&&a.reply_text){lastReplyId=a.reply_id;transcript.textContent=a.transcript||a.reply_text;running=true;startBtn.disabled=true;stopBtn.disabled=false;speak(a.reply_text,currentLocale)}send('streamlit:setFrameHeight',{height:250})}
+ window.addEventListener('message',e=>{if(e.data&&e.data.type==='streamlit:render')onRender(e)});send('streamlit:componentReady',{apiVersion:1});send('streamlit:setFrameHeight',{height:250});
+})();</script></body></html>'''
+with open(os.path.join(LIVE_VOICE_DIR, "index.html"), "w", encoding="utf-8") as _live_voice_file:
+    _live_voice_file.write(_LIVE_VOICE_HTML)
+LIVE_VOICE_COMPONENT = components.declare_component("careloop_live_voice", path=LIVE_VOICE_DIR)
 
 # Self-contained browser camera component with front/rear switching. The HTML
 # is created locally so this remains a single-file Streamlit deployment.
@@ -1522,9 +1549,11 @@ def careloop_agent(client, user_prompt, user_email, language, name="", history=N
         if has_visual_evidence else ""
     )
     voice_instruction = (
-        "Detect the language of the latest user message and reply in that same language. "
-        "Do not rely only on the app language setting. Keep the answer natural for speech; "
-        "avoid markdown tables and long formatting."
+        f"The microphone transcription service detected the latest utterance as {language}. "
+        f"Reply in {language}, even when the app language selector is different. "
+        "If the user explicitly requests another language, follow that request. "
+        "Keep the answer natural for speech and usually to one or two concise sentences. "
+        "Avoid markdown tables and long formatting unless the user asks for detail."
         if voice_mode else f"Reply in {language}, unless the user clearly requests another language."
     )
     system_prompt = f"""You are Careloop, an agentic AI companion. You are not merely a chatbot.
@@ -1573,7 +1602,7 @@ services or a qualified professional."""
             messages=messages,
             tools=tool_specs,
             tool_choice=selected_tool_choice,
-            max_completion_tokens=700 if voice_mode else 1000,
+            max_completion_tokens=450 if voice_mode else 1000,
             temperature=0.2,
         )
         message = response.choices[0].message
@@ -1718,17 +1747,55 @@ def understand_and_reply_audio(client, audio_bytes, mime_type, history, name):
     if groq_client is None:
         raise RuntimeError("GROQ_API_KEY is not configured. Add it in Streamlit Cloud → Settings → Secrets.")
 
-    # Whisper returns both the transcript and detected language for this utterance.
+    # First pass: let Whisper detect the language automatically.
+    stt_model = os.getenv("CARELOOP_GROQ_STT_MODEL", "whisper-large-v3-turbo")
     transcription = groq_client.audio.transcriptions.create(
-        model=os.getenv("CARELOOP_GROQ_STT_MODEL", "whisper-large-v3-turbo"),
+        model=stt_model,
         file=("careloop_voice.webm", audio_bytes, mime_type or "audio/webm"),
         response_format="verbose_json",
         temperature=0.0,
     )
     transcript = str(getattr(transcription, "text", "") or "").strip()
     detected = str(getattr(transcription, "language", "") or "English").strip()
-    if not transcript:
-        raise ValueError("Groq did not detect speech. Please try speaking a little more clearly.")
+
+    # Very short greetings can be misheard by automatic language detection as
+    # punctuation or spoken punctuation labels (for example, "! ?"). Never send
+    # that noise to the chat model as if it were the user's actual message.
+    compact = re.sub(r"[^\w\u0B80-\u0BFF]+", " ", transcript.casefold()).strip()
+    suspicious_transcripts = {
+        "", "!", "?", "!?", "?!", ".", "exclamation point",
+        "question mark", "exclamation point question mark",
+        "question mark exclamation point", "full stop",
+    }
+    suspicious = (
+        not transcript
+        or transcript.casefold().strip() in suspicious_transcripts
+        or compact in suspicious_transcripts
+        or (len(compact) <= 2 and not re.search(r"[\u0B80-\u0BFF]", transcript))
+    )
+    if suspicious:
+        # Retry the common short Tamil-greeting case with the higher-accuracy
+        # multilingual model and Tamil context. If this still fails, ask the user
+        # to repeat rather than speaking out punctuation names.
+        try:
+            retry = groq_client.audio.transcriptions.create(
+                model="whisper-large-v3",
+                file=("careloop_voice_retry.webm", audio_bytes, mime_type or "audio/webm"),
+                language="ta",
+                prompt="தமிழ் உரையாடல். பொதுவான சொற்கள்: வணக்கம், எப்படி இருக்கிறீர்கள், நன்றி, சரி. பேசிய சொற்களை மட்டும் தமிழில் எழுதவும்; நிறுத்தற்குறிகளைச் சொற்களாக எழுத வேண்டாம்.",
+                response_format="verbose_json",
+                temperature=0.0,
+            )
+            retry_text = str(getattr(retry, "text", "") or "").strip()
+            if retry_text and retry_text.casefold().strip() not in suspicious_transcripts:
+                transcript = retry_text
+                detected = str(getattr(retry, "language", "") or "Tamil").strip()
+        except Exception:
+            # Preserve the first result only if it contains meaningful words.
+            pass
+
+    if not transcript or transcript.casefold().strip() in suspicious_transcripts:
+        raise ValueError("I couldn't clearly recognise that short voice message. Please say it once more, a little louder or for a little longer.")
 
     aliases = {
         "tamil": "Tamil", "kannada": "Kannada", "hindi": "Hindi",
@@ -1741,7 +1808,17 @@ def understand_and_reply_audio(client, audio_bytes, mime_type, history, name):
         "korean": "Korean", "thai": "Thai", "vietnamese": "Vietnamese",
         "indonesian": "Indonesian", "nepali": "Nepali", "sinhala": "Sinhala",
     }
-    language_key = next((key for key in SPEECH_LOCALES if key.casefold() == detected.casefold()), None)
+    # Whisper may correctly hear a regional greeting in Latin transliteration
+    # while labelling it as English. Resolve common greetings before choosing TTS.
+    romanized = re.sub(r"[^a-z]+", "", transcript.casefold())
+    romanized_greetings = {
+        "vanakkam": "Tamil", "vanakam": "Tamil", "wanakkam": "Tamil",
+        "namaskara": "Kannada", "namaskaram": "Malayalam",
+        "namaste": "Hindi",
+    }
+    language_key = romanized_greetings.get(romanized)
+    if language_key is None:
+        language_key = next((key for key in SPEECH_LOCALES if key.casefold() == detected.casefold()), None)
     if language_key is None:
         language_key = aliases.get(detected.casefold(), detected.title() if detected else "English")
 
@@ -1750,6 +1827,8 @@ The user's name is {name}. The latest spoken message was detected as {language_k
 Reply naturally in {language_key}, even if the app's language selector is set to another language.
 If the user clearly asks to use a different language, follow that request. If they mix languages,
 reply in the dominant language of this latest utterance. Use conversation history for context.
+Do not interpret punctuation marks as spoken words or answer with names of punctuation marks.
+For a greeting such as வணக்கம், respond with a natural greeting in the same language.
 Be warm, honest, practical, concise, and age-appropriate. Do not claim to be a doctor, therapist,
 or emergency service. Do not diagnose. For urgent danger or serious symptoms, advise contacting
 local emergency services or a qualified professional. Do not invent facts."""
@@ -1995,25 +2074,31 @@ def live_voice_page(client):
         speech_lang=speech_locale,
         reply_id=st.session_state.live_voice_reply_id,
         reply_text=st.session_state.live_voice_reply_text,
+        transcript=st.session_state.get("live_voice_transcript", ""),
         resume_token=st.session_state.live_voice_resume_token,
         server_error=st.session_state.live_voice_server_error,
         key="careloop_live_voice_component",
         default=None,
     )
 
-    if isinstance(live_event, dict) and live_event.get("kind") == "transcript":
+    if isinstance(live_event, dict) and live_event.get("kind") == "audio":
         event_id = str(live_event.get("id", "")).strip()
-        transcript = str(live_event.get("text", "")).strip()
-        # Detect Indic scripts in the browser transcript; the agent is also instructed
-        # to answer in the language of the latest utterance. Browser STT still uses
-        # the selected/detected locale supplied to the component.
-        if event_id and event_id != st.session_state.live_voice_last_event_id and transcript:
+        audio_b64 = str(live_event.get("data", "") or "")
+        if event_id and event_id != st.session_state.live_voice_last_event_id and audio_b64:
             st.session_state.live_voice_last_event_id = event_id
             st.session_state.live_voice_reply_text = ""
             st.session_state.live_voice_server_error = ""
             try:
+                audio_bytes = base64.b64decode(audio_b64, validate=True)
+                detected_language, transcript = understand_and_reply_audio(
+                    client=client,
+                    audio_bytes=audio_bytes,
+                    mime_type=str(live_event.get("mime", "audio/webm") or "audio/webm"),
+                    history=st.session_state.chat_history,
+                    name=st.session_state.user["name"],
+                )
+                st.session_state.live_voice_detected_language = detected_language
                 add_chat_message("user", transcript)
-                detected_language = detect_text_language(transcript, selected_language)
                 st.session_state["agent_generated_image_bytes"] = None
                 answer = careloop_agent(
                     client=client,
@@ -2029,7 +2114,7 @@ def live_voice_page(client):
                 st.session_state.last_reply = answer
                 st.session_state.live_voice_reply_text = answer
                 st.session_state.live_voice_reply_id = event_id
-                st.session_state.live_voice_detected_language = detected_language
+                st.session_state.live_voice_transcript = transcript
             except Exception as exc:
                 error_text = f"Careloop couldn't process that voice message: {type(exc).__name__}: {exc}"
                 st.session_state.live_voice_server_error = error_text
