@@ -1832,23 +1832,10 @@ For a greeting such as வணக்கம், respond with a natural greeting in
 Be warm, honest, practical, concise, and age-appropriate. Do not claim to be a doctor, therapist,
 or emergency service. Do not diagnose. For urgent danger or serious symptoms, advise contacting
 local emergency services or a qualified professional. Do not invent facts."""
-    chat_messages = [{"role": "system", "content": instructions}]
-    for item in history[-8:]:
-        role = "assistant" if item.get("role") == "assistant" else "user"
-        content = str(item.get("content", "")).strip()
-        if content:
-            chat_messages.append({"role": role, "content": content})
-    chat_messages.append({"role": "user", "content": transcript})
-    response = groq_client.chat.completions.create(
-        model=GROQ_MODEL,
-        messages=chat_messages,
-        max_completion_tokens=800,
-        temperature=0.6,
-    )
-    answer = (response.choices[0].message.content or "").strip()
-    if not answer:
-        raise ValueError("Groq returned an empty voice response. Please try again.")
-    return language_key, transcript, answer
+    # Return only the detected language and transcript. The caller sends the
+    # transcript through careloop_agent(), preserving reminder tools, emergency
+    # workflows, and the rest of Careloop's existing agent features.
+    return language_key, transcript
 
 
 def generate_live_voice_reply(transcript, language, history, name):
