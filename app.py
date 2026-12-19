@@ -976,6 +976,20 @@ def init_db():
                 created_at TEXT NOT NULL
             )
         """)
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS quiz_history (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                email TEXT NOT NULL,
+                topic TEXT NOT NULL,
+                difficulty TEXT NOT NULL,
+                mode TEXT NOT NULL,
+                language TEXT NOT NULL,
+                score INTEGER NOT NULL,
+                total INTEGER NOT NULL,
+                duration_seconds INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL
+            )
+        """)
 
 
 def hash_password(password, salt):
@@ -2855,81 +2869,199 @@ def generate_quiz_content_with_retry(client, prompt, max_attempts=3):
     raise RuntimeError(f"Groq could not generate the quiz: {last_error}")
 
 
+@st.fragment(run_every="1s")
+def _quiz_countdown(started_at, limit_seconds):
+    elapsed = max(0, int(time.time() - started_at))
+    remaining = max(0, limit_seconds - elapsed)
+    st.info(f"⏱️ Time remaining: {remaining // 60:02d}:{remaining % 60:02d}")
+
+
 def quiz_page(client):
+    'Multilingual quiz practice, timed exams and per-account quiz history.'
+    email = st.session_state.user["email"].strip().lower()
     st.markdown("## 🧠 " + tr("quiz"))
-    topic = st.text_input(tr("quiz_topic"), placeholder=tr("quiz_topic_hint"))
-    difficulty_labels = [tr("easy"), tr("medium"), tr("hard")]
-    difficulty = st.selectbox(tr("difficulty"), difficulty_labels)
-    question_count = st.number_input(
-        "Number of questions", min_value=1, max_value=50, value=5, step=1,
-        help="Choose between 1 and 50 questions for this quiz."
+    st.caption("Create a practice set or run a timed exam. Results are saved privately to your Careloop account.")
+
+    topic = st.text_input(tr("quiz_topic"), placeholder=tr("quiz_topic_hint"), key="quiz_topic_input")
+    c1, c2, c3 = st.columns(3)
+    with c1:
+        difficulty = st.selectbox(tr("difficulty"), [tr("easy"), tr("medium"), tr("hard")], key="quiz_difficulty")
+    with c2:
+        mode = st.selectbox("Quiz mode", ["Quick practice", "Practice", "Exam"], key="quiz_mode")
+    with c3:
+        preset = {"Quick practice": 5, "Practice": 10, "Exam": 20}[mode]
+        count = int(st.number_input("Number of questions", min_value=1, max_value=50, value=preset, step=1, key="quiz_count"))
+    question_types = st.multiselect(
+        "Question types", ["Multiple choice", "True / False", "Select all that apply"],
+        default=["Multiple choice", "True / False", "Select all that apply"], key="quiz_types"
     )
-    if st.button(tr("generate_quiz")):
+    exam_minutes = 15
+    if mode == "Exam":
+        exam_minutes = st.number_input("Exam time limit (minutes)", min_value=1, max_value=180, value=15, step=1)
+
+    if st.button(tr("generate_quiz"), type="primary", use_container_width=True):
         if not topic.strip():
             st.warning(tr("enter_topic"))
+        elif not question_types:
+            st.warning("Choose at least one question type.")
         else:
-            count = int(question_count)
-            prompt = f"""Create exactly {count} useful multiple-choice questions.
-Topic: {topic}
+            language = st.session_state.language
+            prompt = f"""Create exactly {count} high-quality educational quiz questions.
+Topic: {topic.strip()}
 Difficulty: {difficulty}
-Language: {st.session_state.language}
-
-Return ONLY a valid JSON object with one key, "questions", whose value is an array of exactly {count} items. Each item must contain:
-- "question": a concise question
-- "options": exactly 4 short, distinct answer strings
-- "answer": the zero-based integer index of the one correct option
-- "explanation": one short sentence explaining the answer
-
-Avoid duplicate questions. Check that every answer index is correct. Do not use Markdown fences or text outside the JSON object."""
+Language: {language}. Write EVERY question, option, and explanation in this language.
+Allowed question types: {", ".join(question_types)}. Use a balanced mix where possible.
+Return ONLY a JSON object: {{"questions":[...]}}.
+Each question object must contain:
+- "type": "single", "boolean", or "multi"
+- "question": self-contained question text
+- "options": exactly 4 distinct non-empty strings for every type
+- "answers": array of zero-based correct option indexes (one item for single/boolean; two or more for multi)
+- "explanation": concise explanation that teaches why the correct answer(s) are correct
+For boolean questions, make exactly one option equivalent to True and one equivalent to False; the other two should be plausible statements? No: use exactly two options for boolean questions.
+For single questions use exactly four options and one correct index. For multi questions use exactly four options and two or three correct indexes.
+Avoid duplicate questions, ambiguous stems, trick wording, and answer patterns. Ensure the answer indexes are correct. Do not use Markdown fences or text outside JSON."""
             with st.spinner(tr("creating_quiz")):
                 try:
                     raw = generate_quiz_content_with_retry(client, prompt)
-                    raw = raw.removeprefix("```json").removeprefix("```").removesuffix("```").strip()
+                    raw = raw.strip().removeprefix("```json").removeprefix("```").removesuffix("```").strip()
                     raw = re.sub(r",\s*([}\]])", r"\1", raw)
                     parsed = json.loads(raw)
                     quiz_data = parsed.get("questions") if isinstance(parsed, dict) else parsed
                     if not isinstance(quiz_data, list) or len(quiz_data) != count:
-                        actual = len(quiz_data) if isinstance(quiz_data, list) else 0
-                        raise ValueError(f"Groq returned {actual} questions; {count} were requested. Please try again.")
+                        raise ValueError(f"AI returned {len(quiz_data) if isinstance(quiz_data, list) else 0} questions; {count} were requested.")
                     for item in quiz_data:
-                        if (
-                            not isinstance(item, dict)
-                            or not isinstance(item.get("question"), str)
-                            or not isinstance(item.get("options"), list)
-                            or len(item["options"]) != 4
-                            or not all(isinstance(option, str) and option.strip() for option in item["options"])
-                            or not isinstance(item.get("answer"), int)
-                            or isinstance(item.get("answer"), bool)
-                            or item["answer"] not in range(4)
-                            or not isinstance(item.get("explanation"), str)
-                        ):
-                            raise ValueError("The quiz response had an invalid question format. Please generate it again.")
+                        qtype = item.get("type") if isinstance(item, dict) else None
+                        opts = item.get("options") if isinstance(item, dict) else None
+                        answers = item.get("answers") if isinstance(item, dict) else None
+                        if qtype not in ("single", "boolean", "multi") or not isinstance(item.get("question"), str) or not item["question"].strip() or not isinstance(opts, list) or not isinstance(answers, list) or not isinstance(item.get("explanation"), str) or not item["explanation"].strip():
+                            raise ValueError("A question is missing required fields or has an unsupported type.")
+                        expected_options = 2 if qtype == "boolean" else 4
+                        if len(opts) != expected_options or not all(isinstance(x, str) and x.strip() for x in opts) or len(set(x.strip().casefold() for x in opts)) != len(opts):
+                            raise ValueError("A question has invalid or duplicate answer options.")
+                        if not all(isinstance(a, int) and not isinstance(a, bool) and 0 <= a < len(opts) for a in answers) or len(set(answers)) != len(answers):
+                            raise ValueError("A question has invalid answer indexes.")
+                        if (qtype in ("single", "boolean") and len(answers) != 1) or (qtype == "multi" and not 2 <= len(answers) <= 3):
+                            raise ValueError("A question has the wrong number of correct answers for its type.")
                     st.session_state.quiz = quiz_data
-                    st.session_state.quiz_topic = topic
+                    st.session_state.quiz_topic = topic.strip()
+                    st.session_state.quiz_difficulty_value = difficulty
+                    st.session_state.quiz_mode_value = mode
+                    st.session_state.quiz_language_value = language
+                    st.session_state.quiz_started_at = time.time()
+                    st.session_state.quiz_exam_minutes = int(exam_minutes)
+                    st.session_state.quiz_result_saved = False
+                    for key in list(st.session_state.keys()):
+                        if key.startswith("quiz_answer_"):
+                            st.session_state.pop(key, None)
+                    st.rerun()
                 except Exception as exc:
                     st.error(f"{tr('quiz_error')}: {exc}")
 
-    if st.session_state.get("quiz"):
+    quiz = st.session_state.get("quiz")
+    if quiz:
         st.markdown(f"### {st.session_state.get('quiz_topic', tr('quiz'))}")
-        with st.form("quiz_answers"):
+        started = float(st.session_state.get("quiz_started_at", time.time()))
+        elapsed = max(0, int(time.time() - started))
+        if st.session_state.get("quiz_mode_value") == "Exam":
+            limit = int(st.session_state.get("quiz_exam_minutes", 15)) * 60
+            _quiz_countdown(started, limit)
+        else:
+            st.caption(f"Practice session · {elapsed // 60} min {elapsed % 60} sec elapsed")
+
+        with st.form("quiz_answers_v2"):
             chosen = []
-            for i, question in enumerate(st.session_state.quiz):
+            for i, question in enumerate(quiz):
                 st.write(f"**{i + 1}. {question['question']}**")
-                chosen.append(st.radio(
-                    tr("choose_answer"), question["options"],
-                    key=f"quiz_{i}", index=None
-                ))
-            checked = st.form_submit_button(tr("check_answers"))
-        if checked:
-            score = 0
-            for question, answer in zip(st.session_state.quiz, chosen):
-                correct = question["options"][question["answer"]]
-                if answer == correct:
-                    score += 1
-                    st.success(f"{tr('correct')} — {question['explanation']}")
+                options = question["options"]
+                if question["type"] == "multi":
+                    answer = st.multiselect("Select every correct answer", options, key=f"quiz_answer_{i}")
                 else:
-                    st.error(f"{tr('correct_answer')}: {correct}. {question['explanation']}")
-            st.markdown(f"## {tr('score')}: {score} / {len(st.session_state.quiz)}")
+                    answer = st.radio("Choose one answer", options, key=f"quiz_answer_{i}", index=None)
+                chosen.append(answer)
+            submitted = st.form_submit_button("Submit quiz", type="primary", use_container_width=True)
+
+        if submitted:
+            elapsed = max(0, int(time.time() - started))
+            limit = int(st.session_state.get("quiz_exam_minutes", 15)) * 60
+            timed_out = st.session_state.get("quiz_mode_value") == "Exam" and elapsed > limit
+            if any(not answer for answer in chosen):
+                st.warning("Answer every question before submitting.")
+            else:
+                score = 0
+                for i, (question, answer) in enumerate(zip(quiz, chosen)):
+                    expected = [question["options"][index] for index in question["answers"]]
+                    selected = answer if isinstance(answer, list) else [answer]
+                    correct = set(selected) == set(expected)
+                    if correct and not timed_out:
+                        score += 1
+                    if correct:
+                        st.success(f"Question {i + 1}: Correct. {question['explanation']}")
+                    else:
+                        st.error(f"Question {i + 1}: Correct answer(s): {', '.join(expected)}. {question['explanation']}")
+                if timed_out:
+                    score = 0
+                    st.error("Time limit exceeded. This attempt is recorded as timed out with a score of 0.")
+                st.markdown(f"## {tr('score')}: {score} / {len(quiz)}")
+                st.caption(f"Time taken: {elapsed // 60} min {elapsed % 60} sec")
+                if not st.session_state.get("quiz_result_saved", False):
+                    with db() as conn:
+                        conn.execute("""INSERT INTO quiz_history
+                            (email,topic,difficulty,mode,language,score,total,duration_seconds,created_at)
+                            VALUES(?,?,?,?,?,?,?,?,?)""", (
+                            email, st.session_state.get("quiz_topic", "Quiz"),
+                            st.session_state.get("quiz_difficulty_value", "Medium"),
+                            st.session_state.get("quiz_mode_value", "Practice"),
+                            st.session_state.get("quiz_language_value", st.session_state.language),
+                            score, len(quiz), elapsed,
+                            datetime.now(ZoneInfo("Asia/Kolkata")).isoformat()
+                        ))
+                    st.session_state.quiz_result_saved = True
+                if st.button("Start a new quiz", key="quiz_new_after_submit"):
+                    for key in ["quiz", "quiz_topic", "quiz_started_at", "quiz_result_saved"]:
+                        st.session_state.pop(key, None)
+                    st.rerun()
+
+    st.divider()
+    st.markdown("### 📈 Your quiz performance")
+    with db() as conn:
+        history = conn.execute("""SELECT id,topic,difficulty,mode,language,score,total,duration_seconds,created_at
+            FROM quiz_history WHERE email=? ORDER BY id DESC""", (email,)).fetchall()
+    if not history:
+        st.info("Your completed quizzes will appear here.")
+    else:
+        total_attempts = len(history)
+        total_correct = sum(row[5] for row in history)
+        total_questions = sum(row[6] for row in history)
+        avg_pct = (100 * total_correct / total_questions) if total_questions else 0
+        m1, m2, m3 = st.columns(3)
+        m1.metric("Completed quizzes", total_attempts)
+        m2.metric("Overall accuracy", f"{avg_pct:.1f}%")
+        m3.metric("Questions answered", total_questions)
+        topic_stats = {}
+        for row in history:
+            topic_stats.setdefault(row[1], [0, 0])
+            topic_stats[row[1]][0] += row[5]
+            topic_stats[row[1]][1] += row[6]
+        weakest = sorted(topic_stats.items(), key=lambda pair: (pair[1][0] / pair[1][1]) if pair[1][1] else 1)[0]
+        st.info(f"Practice suggestion: review **{weakest[0]}** ({100 * weakest[1][0] / weakest[1][1]:.1f}% accuracy across saved attempts). This is based on quiz history, not a diagnosis of ability.")
+        st.markdown("**Quiz history**")
+        for row in history:
+            hid, htopic, hdifficulty, hmode, hlang, hscore, htotal, seconds, created = row
+            with st.container(border=True):
+                cols = st.columns([3, 1, 1])
+                cols[0].markdown(f"**{htopic}**")
+                cols[0].caption(f"{hdifficulty} · {hmode} · {hlang} · {created[:16].replace('T', ' ')}")
+                cols[1].metric("Score", f"{hscore}/{htotal}")
+                if cols[2].button("Delete", key=f"quiz_history_delete_{hid}"):
+                    with db() as conn:
+                        conn.execute("DELETE FROM quiz_history WHERE id=? AND email=?", (hid, email))
+                    st.rerun()
+        if st.button("Delete all quiz history", key="quiz_history_delete_all"):
+            with db() as conn:
+                conn.execute("DELETE FROM quiz_history WHERE email=?", (email,))
+            st.success("Your quiz history has been deleted.")
+            st.rerun()
 
 
 
@@ -3187,62 +3319,6 @@ def life_radar_page():
     metric_cols[1].metric("Overdue", len(overdue))
     metric_cols[2].metric("Due today", len(due_today))
     metric_cols[3].metric("Today's events", len(upcoming))
-
-    # Neural Radar Engine v1: transparent, deterministic task scoring.
-    # It uses only information the user entered; it does not infer availability.
-    priority_points = {"High": 45, "Medium": 30, "Low": 15}
-    radar_ranked = []
-    for task in open_tasks:
-        task_id, title, details, due_date, priority, status = task
-        days_left = (date.fromisoformat(due_date) - today).days
-        urgency_points = (
-            50 if days_left < 0 else
-            45 if days_left == 0 else
-            35 if days_left <= 2 else
-            25 if days_left <= 7 else
-            10 if days_left <= 14 else 0
-        )
-        score = min(100, priority_points.get(priority, 30) + urgency_points)
-        if days_left < 0:
-            reason = f"Overdue by {abs(days_left)} day(s)"
-            risk = "Overdue"
-        elif days_left == 0:
-            reason = "Deadline is today"
-            risk = "Due today"
-        elif days_left <= 2:
-            reason = f"Due in {days_left} day(s)"
-            risk = "At risk"
-        elif days_left <= 7:
-            reason = f"Due within {days_left} days"
-            risk = "Upcoming"
-        else:
-            reason = f"Due in {days_left} days"
-            risk = "Normal"
-        radar_ranked.append((score, days_left, priority, title, reason, risk, task_id))
-    radar_ranked.sort(key=lambda item: (-item[0], item[1], item[3].casefold()))
-
-    st.markdown("### 🧠 Neural Radar · Today's action plan")
-    st.caption("Tasks are ranked using your chosen priority and deadline. The score is a transparent rule-based estimate, not an AI prediction.")
-    if not radar_ranked:
-        st.success("You're clear: no open tasks need prioritising.")
-    else:
-        for rank, item in enumerate(radar_ranked[:5], start=1):
-            score, days_left, priority, title, reason, risk, task_id = item
-            with st.container(border=True):
-                plan_cols = st.columns([0.6, 4, 1.2])
-                plan_cols[0].markdown(f"**#{rank}**")
-                plan_cols[1].markdown(f"**{title}**")
-                plan_cols[1].caption(f"{reason} · {priority} priority")
-                plan_cols[2].metric("Radar score", score)
-                if risk in ("Overdue", "Due today"):
-                    st.warning(f"{risk}: consider handling this first.")
-                elif risk == "At risk":
-                    st.info("Coming due soon: plan time for this task.")
-    risk_tasks = [item for item in radar_ranked if item[5] in ("Overdue", "Due today", "At risk")]
-    if risk_tasks:
-        st.markdown("**Deadline watch**")
-        for item in risk_tasks:
-            st.write(f"- {item[3]} — {item[4]}.")
 
     if overdue:
         st.warning("Overdue tasks: " + ", ".join(t[1] for t in overdue[:5]))
