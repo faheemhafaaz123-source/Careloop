@@ -1743,6 +1743,7 @@ def understand_and_reply_audio(client, audio_bytes, mime_type, history, name):
     if len(audio_bytes) > 12 * 1024 * 1024:
         raise ValueError("That recording is too large. Please speak in shorter sentences.")
 
+    voice_stt_started = time.perf_counter()
     groq_client = get_groq_client()
     if groq_client is None:
         raise RuntimeError("GROQ_API_KEY is not configured. Add it in Streamlit Cloud → Settings → Secrets.")
@@ -1757,6 +1758,8 @@ def understand_and_reply_audio(client, audio_bytes, mime_type, history, name):
     )
     transcript = str(getattr(transcription, "text", "") or "").strip()
     detected = str(getattr(transcription, "language", "") or "English").strip()
+    st.session_state["live_voice_stt_first_pass_seconds"] = round(time.perf_counter() - voice_stt_started, 3)
+    voice_stt_retry_started = time.perf_counter()
 
     # Very short greetings can be misheard by automatic language detection as
     # punctuation or spoken punctuation labels (for example, "! ?"). Never send
@@ -1793,6 +1796,9 @@ def understand_and_reply_audio(client, audio_bytes, mime_type, history, name):
         except Exception:
             # Preserve the first result only if it contains meaningful words.
             pass
+
+    st.session_state["live_voice_stt_retry_seconds"] = round(time.perf_counter() - voice_stt_retry_started, 3) if suspicious else 0.0
+    st.session_state["live_voice_stt_total_seconds"] = round(time.perf_counter() - voice_stt_started, 3)
 
     if not transcript or transcript.casefold().strip() in suspicious_transcripts:
         raise ValueError("I couldn't clearly recognise that short voice message. Please say it once more, a little louder or for a little longer.")
@@ -1865,6 +1871,8 @@ Be accurate, warm, practical, and age-appropriate. Do not invent facts."""
             messages.append({"role": role, "content": content[:1200]})
     messages.append({"role": "user", "content": str(transcript).strip()})
 
+    voice_llm_started = time.perf_counter()
+    voice_first_token_seconds = None
     stream = groq_client.chat.completions.create(
         model=GROQ_MODEL,
         messages=messages,
@@ -1880,6 +1888,8 @@ Be accurate, warm, practical, and age-appropriate. Do not invent facts."""
         delta = getattr(choices[0], "delta", None)
         token = getattr(delta, "content", None) if delta else None
         if token:
+            if voice_first_token_seconds is None:
+                voice_first_token_seconds = round(time.perf_counter() - voice_llm_started, 3)
             pieces.append(token)
             partial = "".join(pieces).strip()
             # Stop after the first complete sentence; Live Voice is optimized for
@@ -1887,6 +1897,8 @@ Be accurate, warm, practical, and age-appropriate. Do not invent facts."""
             if re.search(r"[.!?।]\s*$", partial) and len(partial) >= 12:
                 break
     answer = "".join(pieces).strip()
+    st.session_state["live_voice_llm_first_token_seconds"] = voice_first_token_seconds
+    st.session_state["live_voice_llm_total_seconds"] = round(time.perf_counter() - voice_llm_started, 3)
     if not answer:
         raise ValueError("Groq returned an empty live-voice response. Please try again.")
     return answer
@@ -2054,6 +2066,7 @@ def live_voice_page(client):
         "live_voice_server_error": "",
         "live_voice_last_event_id": "",
         "live_voice_resume_token": "",
+        "live_voice_latency": {},
     }
     for key, value in defaults.items():
         if key not in st.session_state:
@@ -2081,8 +2094,12 @@ def live_voice_page(client):
             st.session_state.live_voice_last_event_id = event_id
             st.session_state.live_voice_reply_text = ""
             st.session_state.live_voice_server_error = ""
+            voice_turn_started = time.perf_counter()
             try:
+                decode_started = time.perf_counter()
                 audio_bytes = base64.b64decode(audio_b64, validate=True)
+                st.session_state["live_voice_audio_bytes"] = len(audio_bytes)
+                st.session_state["live_voice_decode_seconds"] = round(time.perf_counter() - decode_started, 3)
                 detected_language, transcript = understand_and_reply_audio(
                     client=client,
                     audio_bytes=audio_bytes,
@@ -2093,6 +2110,8 @@ def live_voice_page(client):
                 st.session_state.live_voice_detected_language = detected_language
                 add_chat_message("user", transcript)
                 st.session_state["agent_generated_image_bytes"] = None
+                st.session_state["live_voice_llm_first_token_seconds"] = None
+                st.session_state["live_voice_llm_total_seconds"] = 0.0
                 needs_agent_tools = (
                     bool(REMINDER_AGENT_TRIGGER.search(transcript))
                     or is_image_generation_request(transcript)
@@ -2122,6 +2141,20 @@ def live_voice_page(client):
                 st.session_state.live_voice_reply_text = answer
                 st.session_state.live_voice_reply_id = event_id
                 st.session_state.live_voice_transcript = transcript
+                st.session_state["live_voice_server_turn_seconds"] = round(time.perf_counter() - voice_turn_started, 3)
+                st.session_state["live_voice_latency"] = {
+                    "Audio payload": f'{st.session_state.get("live_voice_audio_bytes", 0) / 1024:.1f} KB',
+                    "Base64 decode": f'{st.session_state.get("live_voice_decode_seconds", 0):.3f} s',
+                    "Whisper first pass": f'{st.session_state.get("live_voice_stt_first_pass_seconds", 0):.3f} s',
+                    "Whisper retry": f'{st.session_state.get("live_voice_stt_retry_seconds", 0):.3f} s',
+                    "Whisper total": f'{st.session_state.get("live_voice_stt_total_seconds", 0):.3f} s',
+                    "Groq first token": (
+                        f'{st.session_state.get("live_voice_llm_first_token_seconds")} s'
+                        if st.session_state.get("live_voice_llm_first_token_seconds") is not None else "not measured"
+                    ),
+                    "Groq response total": f'{st.session_state.get("live_voice_llm_total_seconds", 0):.3f} s',
+                    "Server turn total": f'{st.session_state.get("live_voice_server_turn_seconds", 0):.3f} s',
+                }
             except Exception as exc:
                 error_text = f"Careloop couldn't process that voice message: {type(exc).__name__}: {exc}"
                 st.session_state.live_voice_server_error = error_text
@@ -2132,6 +2165,12 @@ def live_voice_page(client):
     elif isinstance(live_event, dict) and live_event.get("kind") == "error":
         message = str(live_event.get("message", "Microphone recognition failed."))
         st.session_state.live_voice_server_error = message
+
+    if st.session_state.get("live_voice_latency"):
+        with st.expander("🔎 Live Voice timing diagnostics", expanded=True):
+            st.caption("Server-side timings for the most recent successful voice turn. These measurements do not yet include browser recording or speech-start latency.")
+            for metric, value in st.session_state["live_voice_latency"].items():
+                st.write(f"**{metric}:** {value}")
 
     st.markdown("---")
     st.markdown("### 💬 Conversation")
