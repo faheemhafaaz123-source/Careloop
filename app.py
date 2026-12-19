@@ -1125,6 +1125,27 @@ def get_groq_client():
     return OpenAI(api_key=key, base_url=GROQ_BASE_URL, timeout=45.0, max_retries=1)
 
 
+def get_openrouter_client():
+    """Create the OpenRouter client for free hosted-model fallback."""
+    try:
+        key = st.secrets.get("OPENROUTER_API_KEY", "")
+    except Exception:
+        key = ""
+    key = str(key or os.getenv("OPENROUTER_API_KEY", "")).strip()
+    if not key:
+        return None
+    return OpenAI(
+        api_key=key,
+        base_url="https://openrouter.ai/api/v1",
+        timeout=60.0,
+        max_retries=1,
+        default_headers={
+            "HTTP-Referer": "https://careloop.streamlit.app",
+            "X-Title": "Careloop",
+        },
+    )
+
+
 def ask_ai(client, messages, language, name):
     """Use Groq for ordinary text chat; keep Gemini as a temporary key-missing fallback."""
     instructions = f"""
@@ -1626,8 +1647,13 @@ def detect_text_language(text, fallback="English"):
 def careloop_agent(client, user_prompt, user_email, language, name="", history=None, voice_mode=False):
     """Shared agent loop for chat and voice: plan, call allow-listed tools, observe, and respond."""
     groq_client = get_groq_client()
-    if groq_client is None:
-        raise RuntimeError("GROQ_API_KEY is missing. Add it in Streamlit Cloud → Settings → Secrets.")
+    agent_client = groq_client or get_openrouter_client()
+    agent_model = GROQ_MODEL if groq_client is not None else "openrouter/free"
+    if agent_client is None:
+        raise RuntimeError(
+            "No chat AI provider is configured. Add GROQ_API_KEY or OPENROUTER_API_KEY "
+            "in Streamlit Cloud → Settings → Secrets."
+        )
 
     now = datetime.now(ZoneInfo("Asia/Kolkata"))
     has_visual_evidence = "[VISUAL EVIDENCE FROM ATTACHED PHOTO]" in str(user_prompt or "")
@@ -1688,8 +1714,8 @@ services or a qualified professional."""
             {"type": "function", "function": {"name": "render_diagram" if is_precision_diagram_request(user_prompt) else "generate_image"}}
             if explicit_image_request and round_index == 0 else "auto"
         )
-        response = groq_client.chat.completions.create(
-            model=GROQ_MODEL,
+        response = agent_client.chat.completions.create(
+            model=agent_model,
             messages=messages,
             tools=tool_specs,
             tool_choice=selected_tool_choice,
@@ -1757,8 +1783,8 @@ services or a qualified professional."""
             })
 
     # Final observation pass has no tools, so the model cannot continue mutating data indefinitely.
-    final_response = groq_client.chat.completions.create(
-        model=GROQ_MODEL, messages=messages,
+    final_response = agent_client.chat.completions.create(
+        model=agent_model, messages=messages,
         max_completion_tokens=500 if voice_mode else 700,
         temperature=0.2,
     )
@@ -2157,9 +2183,6 @@ def auth_screen(client):
     st.subheader(tr("creator_access"))
     creator_code = st.text_input(tr("creator_code"), type="password", key="creator_access_code")
     if st.button(tr("enter_creator"), use_container_width=True):
-        # Streamlit Cloud reads its dashboard Secrets; local Streamlit reads
-        # .streamlit/secrets.toml. Environment variables are a safe fallback for
-        # local launches and deployment platforms that inject secrets as env vars.
         try:
             expected = st.secrets.get("CREATOR_ACCESS_CODE", "")
             creator_name = st.secrets.get("CREATOR_NAME", "Careloop Creator")
@@ -2169,17 +2192,9 @@ def auth_screen(client):
             creator_name = "Careloop Creator"
             creator_email = "creator@careloop.local"
 
-        expected = str(expected or os.getenv("CREATOR_ACCESS_CODE", "")).strip()
-        creator_name = str(creator_name or os.getenv("CREATOR_NAME", "Careloop Creator")).strip()
-        creator_email = str(creator_email or os.getenv("CREATOR_EMAIL", "creator@careloop.local")).strip()
-        supplied_code = str(creator_code or "").strip()
-
         if not expected:
-            st.error(
-                "Creator access is not configured on this server. Set CREATOR_ACCESS_CODE "
-                "in Streamlit Cloud → Settings → Secrets, or in .streamlit/secrets.toml locally."
-            )
-        elif hmac.compare_digest(supplied_code, expected):
+            st.error(tr("creator_config_missing"))
+        elif hmac.compare_digest(creator_code, str(expected)):
             st.session_state.user = {"name": creator_name, "email": creator_email}
             st.session_state.is_creator = True
             st.rerun()
@@ -3201,14 +3216,10 @@ def local_ai_page():
             model_data = json.loads(response.read().decode("utf-8"))
         models = [item.get("name", "") for item in model_data.get("models", []) if item.get("name")]
     except Exception as exc:
-        st.warning("Ollama is not available to this Careloop server.")
+        st.error("Careloop cannot reach Ollama from this Streamlit server.")
         st.markdown(
-            "Local AI works when Careloop and Ollama run on the same computer. "
-            "On your Mac, start Ollama and launch Careloop with "
-            "`python3 -m streamlit run streamlit_app.py`. "
-            "On Streamlit Cloud, this section remains visible, but the cloud server "
-            "cannot access Ollama installed on your Mac's `localhost`. Cloud chat "
-            "continues to use your configured Groq/Gemini services."
+            "Start Ollama on this same computer, then run Careloop locally with `streamlit run streamlit_app.py`. "
+            "A Streamlit Cloud server cannot access Ollama running on your Mac's `localhost`."
         )
         with st.expander("Connection details"):
             st.code(f"OLLAMA_HOST={ollama_base}\n{type(exc).__name__}: {exc}")
