@@ -941,6 +941,42 @@ def init_db():
             )
         """)
 
+        # Life Radar data is private to each registered Careloop user.
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS life_tasks (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                email TEXT NOT NULL,
+                title TEXT NOT NULL,
+                details TEXT DEFAULT '',
+                due_date TEXT NOT NULL,
+                priority TEXT NOT NULL DEFAULT 'Medium',
+                status TEXT NOT NULL DEFAULT 'Open',
+                created_at TEXT NOT NULL
+            )
+        """)
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS life_events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                email TEXT NOT NULL,
+                title TEXT NOT NULL,
+                event_date TEXT NOT NULL,
+                start_time TEXT NOT NULL,
+                end_time TEXT NOT NULL,
+                details TEXT DEFAULT '',
+                created_at TEXT NOT NULL
+            )
+        """)
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS life_goals (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                email TEXT NOT NULL,
+                title TEXT NOT NULL,
+                target_date TEXT,
+                progress INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL
+            )
+        """)
+
 
 def hash_password(password, salt):
     return hashlib.pbkdf2_hmac(
@@ -3117,6 +3153,215 @@ def reminders_page():
 
 
 
+
+def life_radar_page():
+    """Personal task, schedule and goal dashboard. All records are user-scoped."""
+    user_email = st.session_state.user["email"].strip().lower()
+    today = datetime.now(ZoneInfo("Asia/Kolkata")).date()
+    now_text = datetime.now(ZoneInfo("Asia/Kolkata")).strftime("%Y-%m-%d %H:%M")
+
+    st.markdown("## 🧭 Life Radar")
+    st.caption("Your tasks, schedule and goals in one place. Data is private to your Careloop account.")
+
+    with db() as conn:
+        tasks = conn.execute("""
+            SELECT id,title,details,due_date,priority,status
+            FROM life_tasks WHERE email=? ORDER BY due_date, 
+            CASE priority WHEN 'High' THEN 0 WHEN 'Medium' THEN 1 ELSE 2 END, id
+        """, (user_email,)).fetchall()
+        events = conn.execute("""
+            SELECT id,title,event_date,start_time,end_time,details
+            FROM life_events WHERE email=? ORDER BY event_date,start_time,id
+        """, (user_email,)).fetchall()
+        goals = conn.execute("""
+            SELECT id,title,target_date,progress FROM life_goals
+            WHERE email=? ORDER BY target_date,id
+        """, (user_email,)).fetchall()
+
+    open_tasks = [t for t in tasks if t[5] != "Done"]
+    overdue = [t for t in open_tasks if t[3] < today.isoformat()]
+    due_today = [t for t in open_tasks if t[3] == today.isoformat()]
+    upcoming = [e for e in events if e[2] == today.isoformat()]
+    metric_cols = st.columns(4)
+    metric_cols[0].metric("Open tasks", len(open_tasks))
+    metric_cols[1].metric("Overdue", len(overdue))
+    metric_cols[2].metric("Due today", len(due_today))
+    metric_cols[3].metric("Today's events", len(upcoming))
+
+    if overdue:
+        st.warning("Overdue tasks: " + ", ".join(t[1] for t in overdue[:5]))
+
+    # Detect overlapping manually-created calendar events on the same date.
+    conflicts = []
+    by_date = {}
+    for event in events:
+        by_date.setdefault(event[2], []).append(event)
+    for event_date, day_events in by_date.items():
+        day_events.sort(key=lambda item: item[3])
+        for i, first in enumerate(day_events):
+            for second in day_events[i + 1:]:
+                if second[3] < first[4]:
+                    conflicts.append((event_date, first[1], second[1]))
+                else:
+                    break
+    if conflicts:
+        st.warning("Schedule conflicts detected")
+        for event_date, first_title, second_title in conflicts:
+            st.write(f"- **{event_date}:** {first_title} overlaps with {second_title}")
+    else:
+        st.success("No overlapping calendar events found.")
+
+    tab_tasks, tab_calendar, tab_goals = st.tabs(["✅ Tasks", "🗓️ Calendar", "🎯 Goals"])
+
+    with tab_tasks:
+        st.subheader("Add a task")
+        with st.form("life_radar_add_task", clear_on_submit=True):
+            task_title = st.text_input("Task", placeholder="e.g. Finish science project")
+            task_details = st.text_area("Details (optional)", height=70)
+            task_due = st.date_input("Deadline", value=today, key="life_task_due")
+            task_priority = st.selectbox("Priority", ["High", "Medium", "Low"], index=1)
+            add_task = st.form_submit_button("Add task", use_container_width=True)
+        if add_task:
+            if not task_title.strip():
+                st.error("Enter a task name.")
+            else:
+                with db() as conn:
+                    conn.execute("""INSERT INTO life_tasks
+                        (email,title,details,due_date,priority,status,created_at)
+                        VALUES(?,?,?,?,?,'Open',?)""",
+                        (user_email, task_title.strip(), task_details.strip(), task_due.isoformat(),
+                         task_priority, datetime.now(ZoneInfo("Asia/Kolkata")).isoformat()))
+                st.success("Task added.")
+                st.rerun()
+
+        st.subheader("Your tasks")
+        if not tasks:
+            st.info("No tasks yet. Add your first task above.")
+        for task_id, title, details, due_date, priority, status in tasks:
+            with st.container(border=True):
+                task_cols = st.columns([4, 1, 1])
+                task_cols[0].markdown(f"**{title}**")
+                task_cols[0].caption(f"Due {due_date} · {priority} priority" + (f" · {details}" if details else ""))
+                task_cols[1].caption(status)
+                if status != "Done":
+                    if task_cols[2].button("Complete", key=f"life_task_done_{task_id}"):
+                        with db() as conn:
+                            conn.execute("UPDATE life_tasks SET status='Done' WHERE id=? AND email=?", (task_id, user_email))
+                        st.rerun()
+                else:
+                    if task_cols[2].button("Reopen", key=f"life_task_reopen_{task_id}"):
+                        with db() as conn:
+                            conn.execute("UPDATE life_tasks SET status='Open' WHERE id=? AND email=?", (task_id, user_email))
+                        st.rerun()
+                if st.button("Delete task", key=f"life_task_delete_{task_id}"):
+                    with db() as conn:
+                        conn.execute("DELETE FROM life_tasks WHERE id=? AND email=?", (task_id, user_email))
+                    st.rerun()
+
+    with tab_calendar:
+        st.subheader("Add a calendar event")
+        with st.form("life_radar_add_event", clear_on_submit=True):
+            event_title = st.text_input("Event", placeholder="e.g. Team meeting")
+            event_date = st.date_input("Event date", value=today, key="life_event_date")
+            event_start = st.time_input("Starts", value=dt_time(9, 0), key="life_event_start")
+            event_end = st.time_input("Ends", value=dt_time(10, 0), key="life_event_end")
+            event_details = st.text_area("Notes (optional)", height=60, key="life_event_details")
+            add_event = st.form_submit_button("Add event", use_container_width=True)
+        if add_event:
+            if not event_title.strip():
+                st.error("Enter an event name.")
+            elif event_end <= event_start:
+                st.error("The end time must be later than the start time.")
+            else:
+                with db() as conn:
+                    conn.execute("""INSERT INTO life_events
+                        (email,title,event_date,start_time,end_time,details,created_at)
+                        VALUES(?,?,?,?,?,?,?)""",
+                        (user_email, event_title.strip(), event_date.isoformat(),
+                         event_start.strftime("%H:%M"), event_end.strftime("%H:%M"),
+                         event_details.strip(), datetime.now(ZoneInfo("Asia/Kolkata")).isoformat()))
+                st.success("Event added.")
+                st.rerun()
+
+        st.subheader("Upcoming events")
+        future_events = [e for e in events if e[2] >= today.isoformat()]
+        if not future_events:
+            st.info("No upcoming events. Add one above.")
+        for event_id, title, event_day, start, end, details in future_events:
+            with st.container(border=True):
+                st.markdown(f"**{title}**")
+                st.caption(f"{event_day} · {start}–{end}" + (f" · {details}" if details else ""))
+                if st.button("Delete event", key=f"life_event_delete_{event_id}"):
+                    with db() as conn:
+                        conn.execute("DELETE FROM life_events WHERE id=? AND email=?", (event_id, user_email))
+                    st.rerun()
+
+        st.subheader("Free-time overview")
+        selected_day = st.date_input("Check a date", value=today, key="life_free_time_day")
+        day_events = [e for e in events if e[2] == selected_day.isoformat()]
+        if not day_events:
+            st.info("No events scheduled. Your calendar is completely free that day.")
+        else:
+            intervals = sorted((e[3], e[4], e[1]) for e in day_events)
+            # Show gaps in a conventional daytime window; this is not a claim
+            # that the user is available outside the events they entered.
+            window_start, window_end = dt_time(9, 0), dt_time(18, 0)
+            cursor = window_start
+            gaps = []
+            for start_text, end_text, title in intervals:
+                start_time = datetime.strptime(start_text, "%H:%M").time()
+                end_time = datetime.strptime(end_text, "%H:%M").time()
+                clipped_start = max(start_time, window_start)
+                clipped_end = min(end_time, window_end)
+                if clipped_start > cursor:
+                    gaps.append((cursor.strftime("%H:%M"), clipped_start.strftime("%H:%M")))
+                if clipped_end > cursor:
+                    cursor = clipped_end
+            if cursor < window_end:
+                gaps.append((cursor.strftime("%H:%M"), window_end.strftime("%H:%M")))
+            st.write("Available gaps from 09:00 to 18:00 (based only on events you entered):")
+            for gap_start, gap_end in gaps:
+                st.write(f"- {gap_start}–{gap_end}")
+            st.caption("This checks 09:00–18:00 only. It is a basic gap calculation, not a prediction of your real availability or travel time.")
+
+    with tab_goals:
+        st.subheader("Add a goal")
+        with st.form("life_radar_add_goal", clear_on_submit=True):
+            goal_title = st.text_input("Goal", placeholder="e.g. Read 12 books")
+            goal_target = st.date_input("Target date", value=today + timedelta(days=30), key="life_goal_target")
+            goal_progress = st.slider("Starting progress", 0, 100, 0, key="life_goal_progress")
+            add_goal = st.form_submit_button("Add goal", use_container_width=True)
+        if add_goal:
+            if not goal_title.strip():
+                st.error("Enter a goal.")
+            else:
+                with db() as conn:
+                    conn.execute("""INSERT INTO life_goals
+                        (email,title,target_date,progress,created_at) VALUES(?,?,?,?,?)""",
+                        (user_email, goal_title.strip(), goal_target.isoformat(), goal_progress,
+                         datetime.now(ZoneInfo("Asia/Kolkata")).isoformat()))
+                st.success("Goal added.")
+                st.rerun()
+
+        if not goals:
+            st.info("No goals yet. Add a goal above.")
+        for goal_id, title, target_date, progress in goals:
+            with st.container(border=True):
+                st.markdown(f"**{title}**")
+                st.caption(f"Target: {target_date or 'No target date'} · {progress}% complete")
+                changed = st.slider("Progress", 0, 100, int(progress), key=f"life_goal_progress_{goal_id}")
+                if st.button("Save progress", key=f"life_goal_save_{goal_id}"):
+                    with db() as conn:
+                        conn.execute("UPDATE life_goals SET progress=? WHERE id=? AND email=?", (changed, goal_id, user_email))
+                    st.success("Goal progress saved.")
+                    st.rerun()
+                if st.button("Delete goal", key=f"life_goal_delete_{goal_id}"):
+                    with db() as conn:
+                        conn.execute("DELETE FROM life_goals WHERE id=? AND email=?", (goal_id, user_email))
+                    st.rerun()
+
+
+
 def profile_page():
     st.markdown("## 👤 " + tr("profile"))
     user = st.session_state.user
@@ -3351,7 +3596,7 @@ def main():
             st.rerun()
 
         pages = [
-            tr("dashboard"), tr("companion"), "🎧 Live Voice", tr("quiz"),
+            tr("dashboard"), "🧭 Life Radar", tr("companion"), "🎧 Live Voice", tr("quiz"),
             tr("reminders"), "🖥️ Local AI", tr("profile"),
         ]
         if st.session_state.get("is_creator", False):
@@ -3373,6 +3618,10 @@ def main():
 
     if page == "🖥️ Local AI":
         local_ai_page()
+        return
+
+    if page == "🧭 Life Radar":
+        life_radar_page()
         return
 
     if not client:
