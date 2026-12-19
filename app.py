@@ -3205,33 +3205,35 @@ def creator_users_page():
 
 
 def local_ai_page():
-    """Chat with an Ollama model running on the same device as this Streamlit server."""
+    """Prefer Ollama locally; use OpenRouter automatically when Ollama is unreachable."""
     st.markdown("## 🖥️ Local AI")
-    st.caption("Runs through Ollama on this computer. Prompts and replies stay on this computer; no Groq or Gemini call is made here.")
 
     ollama_base = os.getenv("OLLAMA_HOST", "http://127.0.0.1:11434").rstrip("/")
+    models = []
+    ollama_error = None
     try:
         request = urllib.request.Request(f"{ollama_base}/api/tags", headers={"Accept": "application/json"})
         with urllib.request.urlopen(request, timeout=3) as response:
             model_data = json.loads(response.read().decode("utf-8"))
         models = [item.get("name", "") for item in model_data.get("models", []) if item.get("name")]
     except Exception as exc:
-        st.error("Careloop cannot reach Ollama from this Streamlit server.")
-        st.markdown(
-            "Start Ollama on this same computer, then run Careloop locally with `streamlit run streamlit_app.py`. "
-            "A Streamlit Cloud server cannot access Ollama running on your Mac's `localhost`."
-        )
-        with st.expander("Connection details"):
-            st.code(f"OLLAMA_HOST={ollama_base}\n{type(exc).__name__}: {exc}")
-        return
+        ollama_error = exc
 
+    hosted_client = None
     if not models:
-        st.warning("Ollama is running, but no models are installed. In Terminal, run: `ollama pull qwen2.5:3b`.")
-        return
-
-    preferred = next((name for name in models if name.startswith("qwen2.5:3b")), models[0])
-    model = st.selectbox("Local model", models, index=models.index(preferred), key="local_ai_model")
-    st.caption(f"Connected to Ollama · {len(models)} model(s) available · Offline after the model is downloaded")
+        hosted_client = get_openrouter_client()
+        if hosted_client is None:
+            st.error("Ollama is unavailable here, and the OpenRouter fallback is not configured.")
+            st.info("Add OPENROUTER_API_KEY to Streamlit Cloud → Settings → Secrets. On your Mac, start Ollama to use the offline model.")
+            with st.expander("Connection details"):
+                st.code(f"OLLAMA_HOST={ollama_base}\n{type(ollama_error).__name__ if ollama_error else 'No models installed'}: {ollama_error or 'Ollama returned no installed models.'}")
+            return
+        st.info("Ollama isn't reachable from this server. Careloop has automatically switched to the hosted free model through OpenRouter. An internet connection is required.")
+        model = "openrouter/free"
+    else:
+        preferred = next((name for name in models if name.startswith("qwen2.5:3b")), models[0])
+        model = st.selectbox("Local model", models, index=models.index(preferred), key="local_ai_model")
+        st.caption(f"Connected to Ollama · {len(models)} model(s) available · Offline after the model is downloaded")
 
     if "local_ai_messages" not in st.session_state:
         st.session_state.local_ai_messages = []
@@ -3249,35 +3251,51 @@ def local_ai_page():
         with st.chat_message("user"):
             st.markdown(prompt)
         with st.chat_message("assistant"):
-            with st.spinner("Thinking locally…"):
+            thinking_label = "Thinking with hosted AI…" if hosted_client else "Thinking locally…"
+            with st.spinner(thinking_label):
                 language = st.session_state.get("language", "English")
                 system_prompt = (
-                    "You are Careloop Local AI, a helpful, careful and friendly assistant. "
+                    "You are Careloop AI, a helpful, careful and friendly assistant. "
                     f"Reply in {language} unless the user explicitly requests another language. "
                     "Be clear and age-friendly. If you are unsure, say so; never invent facts."
                 )
-                payload = {
-                    "model": model,
-                    "messages": [{"role": "system", "content": system_prompt}] + st.session_state.local_ai_messages[-16:],
-                    "stream": False,
-                    "options": {"temperature": 0.4},
-                }
                 try:
-                    request = urllib.request.Request(
-                        f"{ollama_base}/api/chat",
-                        data=json.dumps(payload).encode("utf-8"),
-                        headers={"Content-Type": "application/json"},
-                        method="POST",
-                    )
-                    with urllib.request.urlopen(request, timeout=180) as response:
-                        result = json.loads(response.read().decode("utf-8"))
-                    answer = result.get("message", {}).get("content", "").strip()
+                    if hosted_client is not None:
+                        chat_messages = [{"role": "system", "content": system_prompt}]
+                        chat_messages.extend(
+                            {"role": "assistant" if item.get("role") == "assistant" else "user",
+                             "content": str(item.get("content", ""))}
+                            for item in st.session_state.local_ai_messages[-16:]
+                        )
+                        response = hosted_client.chat.completions.create(
+                            model=model,
+                            messages=chat_messages,
+                            temperature=0.4,
+                            max_tokens=1200,
+                        )
+                        answer = (response.choices[0].message.content or "").strip()
+                    else:
+                        payload = {
+                            "model": model,
+                            "messages": [{"role": "system", "content": system_prompt}] + st.session_state.local_ai_messages[-16:],
+                            "stream": False,
+                            "options": {"temperature": 0.4},
+                        }
+                        request = urllib.request.Request(
+                            f"{ollama_base}/api/chat",
+                            data=json.dumps(payload).encode("utf-8"),
+                            headers={"Content-Type": "application/json"},
+                            method="POST",
+                        )
+                        with urllib.request.urlopen(request, timeout=180) as response:
+                            result = json.loads(response.read().decode("utf-8"))
+                        answer = result.get("message", {}).get("content", "").strip()
                     if not answer:
-                        raise RuntimeError("Ollama returned an empty response.")
+                        raise RuntimeError("The AI provider returned an empty response.")
                     st.markdown(answer)
                     st.session_state.local_ai_messages.append({"role": "assistant", "content": answer})
                 except Exception as exc:
-                    st.error(f"Local AI request failed: {exc}")
+                    st.error(f"Careloop AI request failed: {exc}")
                     st.session_state.local_ai_messages.pop()
 
 
