@@ -13,6 +13,7 @@ import wave
 import time
 import urllib.request
 import urllib.error
+from PIL import Image, ImageDraw, ImageFont
 
 import streamlit as st
 import streamlit.components.v1 as components
@@ -1184,10 +1185,88 @@ def is_image_generation_request(prompt):
         r"\b(create|generate|draw|paint|design|illustrate|render|make)\b.{0,70}\b(image|picture|photo|photograph|drawing|illustration|diagram|visual)\b",
         r"\b(show me|can you show me|display)\b.{0,35}\b(a|an|the)?\s*(image|picture|photo|photograph|drawing|illustration|diagram)\b",
         r"\b(image|picture|photo|photograph|drawing|illustration|diagram)\b.{0,60}\b(of|for|showing)\b",
+        r"\b(draw|create|generate|make|show)\b.{0,60}\b(triangle|square|rectangle|circle|geometry|graph|flowchart|figure)\b",
         r"\b(as a picture|in a picture|in an image|as an image|visualise|visualize)\b",
         r"\bಚಿತ್ರ(ವನ್ನು|ವನ್ನ|)\b|\bபடம்\b|\bபடத்தை\b|\bतस्वीर\b|\bचित्र\b|\bಚಿತ್ರಿಸಿ\b|\bவரைய\b",
     ]
     return any(re.search(pattern, text) for pattern in patterns)
+
+
+def is_precision_diagram_request(prompt):
+    """Identify explicit requests for structured educational/technical diagrams."""
+    text = (prompt or "").casefold()
+    terms = (
+        "diagram", "geometry", "triangle", "parallel lines", "angle", "quadrilateral",
+        "coordinate plane", "graph", "flowchart", "labelled diagram", "labeled diagram",
+        "draw the figure", "textbook figure", "maths figure", "math figure",
+    )
+    return is_image_generation_request(prompt) and any(term in text for term in terms)
+
+
+def render_structured_diagram(spec, width=1200, height=850):
+    """Render a validated, normalized diagram spec to PNG; never executes supplied code."""
+    if not isinstance(spec, dict):
+        raise ValueError("Diagram specification must be an object.")
+    title = str(spec.get("title", "")).strip()[:100]
+    elements = spec.get("elements")
+    if not isinstance(elements, list) or not elements or len(elements) > 100:
+        raise ValueError("Diagram needs between 1 and 100 elements.")
+    scale = 3
+    W, H = width * scale, height * scale
+    image = Image.new("RGB", (W, H), "white")
+    draw = ImageDraw.Draw(image)
+    try:
+        font = ImageFont.truetype("DejaVuSans.ttf", 18 * scale)
+        title_font = ImageFont.truetype("DejaVuSans.ttf", 25 * scale)
+    except OSError:
+        font = ImageFont.load_default()
+        title_font = font
+    margin_x, margin_y = 70, 90
+    if title:
+        draw.text((margin_x * scale, 22 * scale), title, fill="#20243a", font=title_font)
+
+    def coord(value, limit):
+        value = float(value)
+        if not 0 <= value <= 100:
+            raise ValueError("All diagram coordinates must be between 0 and 100.")
+        return int((margin_x + value * (width - 2 * margin_x) / 100) * scale) if limit == "x" else int((margin_y + value * (height - 2 * margin_y) / 100) * scale)
+
+    for item in elements:
+        if not isinstance(item, dict):
+            raise ValueError("Each diagram element must be an object.")
+        kind = str(item.get("kind", "")).lower()
+        color = str(item.get("color", "#20243a"))[:20]
+        stroke = max(1, min(8, int(item.get("stroke", 2)))) * scale
+        if kind == "line":
+            x1, y1 = coord(item.get("x1"), "x"), coord(item.get("y1"), "y")
+            x2, y2 = coord(item.get("x2"), "x"), coord(item.get("y2"), "y")
+            draw.line((x1, y1, x2, y2), fill=color, width=stroke)
+        elif kind == "circle":
+            cx, cy = coord(item.get("x"), "x"), coord(item.get("y"), "y")
+            r = float(item.get("r", 0))
+            if not 0 < r <= 50:
+                raise ValueError("Circle radius must be greater than 0 and at most 50.")
+            rp = int(r * (width - 2 * margin_x) / 100 * scale)
+            draw.ellipse((cx-rp, cy-rp, cx+rp, cy+rp), outline=color, width=stroke)
+        elif kind == "polygon":
+            points = item.get("points")
+            if not isinstance(points, list) or not 3 <= len(points) <= 30:
+                raise ValueError("A polygon needs 3 to 30 coordinate pairs.")
+            pts = [(coord(pt[0], "x"), coord(pt[1], "y")) for pt in points if isinstance(pt, (list, tuple)) and len(pt) == 2]
+            if len(pts) != len(points):
+                raise ValueError("Invalid polygon point.")
+            draw.line(pts + [pts[0]], fill=color, width=stroke, joint="curve")
+        elif kind == "text":
+            x, y = coord(item.get("x"), "x"), coord(item.get("y"), "y")
+            label = str(item.get("text", ""))[:80]
+            if label:
+                draw.text((x, y), label, fill=color, font=font, stroke_width=0)
+        else:
+            raise ValueError(f"Unsupported diagram element kind: {kind}. Use line, circle, polygon, or text.")
+    image = image.resize((width, height), Image.Resampling.LANCZOS)
+    output = BytesIO()
+    image.save(output, format="PNG", optimize=True)
+    return output.getvalue()
 
 
 def generate_chat_image(client, prompt, language, name):
@@ -1337,10 +1416,20 @@ def generate_cloudflare_image(prompt, language="English", name=""):
         detail += f"Credential lookup diagnostics: {credential_sources}. Check this app’s deployed Secrets configuration. Secret values are never displayed."
         raise RuntimeError(detail)
 
+    # The image model is text-to-image, not a precision drawing engine. When
+    # visual evidence from an attached textbook/photo is present in the prompt,
+    # explicitly preserve its facts and relationships instead of embellishing.
     image_prompt = (
-        f"Create one clear, high-quality image. User request: {prompt}. "
-        f"Make it appropriate and visually accurate. For educational diagrams, prioritize correct structure "
-        f"and avoid long text labels. User display name: {name}. App language: {language}."
+        "Create one clear educational or illustrative image from the request below. "
+        "SOURCE-OF-TRUTH RULES: If the request contains a section named [VISUAL EVIDENCE FROM ATTACHED PHOTO], "
+        "treat that evidence as authoritative. Preserve every stated object, count, label, value, angle, "
+        "direction, connection, and spatial relationship. Do not add, remove, rename, or guess details. "
+        "If a detail is missing or uncertain, leave it unlabeled rather than inventing it. "
+        "For mathematics, geometry, science, maps, charts, and technical diagrams, use a clean textbook-style "
+        "layout with simple lines and uncluttered labels; no decorative effects that change meaning. "
+        "For creative illustration requests, make an attractive image while still following the user's subject. "
+        f"User request and available source evidence: {prompt}. "
+        f"App language: {language}."
     )[:2048]
     model = "@cf/black-forest-labs/flux-1-schnell"
     url = f"https://api.cloudflare.com/client/v4/accounts/{account_id}/ai/run/{model}"
@@ -1409,7 +1498,8 @@ def _reminder_tool_definitions():
         {"type":"function","function":{"name":"delete_reminder","description":"Delete an existing reminder only when the user clearly requests deletion. List reminders first if its ID is unknown.","parameters":{"type":"object","properties":{"id":{"type":"integer"}},"required":["id"],"additionalProperties":False}}},
         {"type":"function","function":{"name":"mark_reminder_taken","description":"Mark a reminder as taken for the current day. List reminders first if its ID is unknown.","parameters":{"type":"object","properties":{"id":{"type":"integer"}},"required":["id"],"additionalProperties":False}}},
         {"type":"function","function":{"name":"snooze_reminder","description":"Snooze a reminder for ten minutes. List reminders first if its ID is unknown.","parameters":{"type":"object","properties":{"id":{"type":"integer"}},"required":["id"],"additionalProperties":False}}},
-        {"type":"function","function":{"name":"generate_image","description":"Generate an image only when the user explicitly asks to create, draw, design, or generate a picture, image, photo, illustration, or diagram. This tool uses Cloudflare Workers AI. Do not use for requests to find existing images.","parameters":{"type":"object","properties":{"prompt":{"type":"string","description":"Detailed visual description based on the user's request."}},"required":["prompt"],"additionalProperties":False}}},
+        {"type": "function", "function": {"name": "render_diagram", "description": "Render a precise educational or technical diagram from normalized coordinates 0-100. Preserve readable source labels and relationships; do not invent measurements. Elements may be line (x1,y1,x2,y2), circle (x,y,r), polygon (points), or text (x,y,text). Use this instead of creative image generation for textbook geometry and diagrams.", "parameters": {"type": "object", "properties": {"title": {"type": "string"}, "elements": {"type": "array", "items": {"type": "object", "properties": {"kind": {"type": "string", "enum": ["line", "circle", "polygon", "text"]}, "x": {"type": "number"}, "y": {"type": "number"}, "x1": {"type": "number"}, "y1": {"type": "number"}, "x2": {"type": "number"}, "y2": {"type": "number"}, "r": {"type": "number"}, "text": {"type": "string"}, "points": {"type": "array", "items": {"type": "array", "items": {"type": "number"}}}, "color": {"type": "string"}, "stroke": {"type": "integer"}}, "required": ["kind"], "additionalProperties": False}}}, "required": ["elements"], "additionalProperties": False}}},
+        {"type":"function","function":{"name":"generate_image","description":"Generate an image only when the user explicitly asks to create, draw, design, or generate a picture, image, photo, illustration, or diagram. This tool uses Cloudflare Workers AI. If the user message includes [VISUAL EVIDENCE FROM ATTACHED PHOTO], include that evidence in the prompt and preserve its exact facts, labels, values, counts, angles, and relationships. Never invent missing diagram details. Do not use for requests to find existing images.","parameters":{"type":"object","properties":{"prompt":{"type":"string","description":"Detailed visual description based on the user's request and any attached-photo visual evidence. Preserve source facts and relationships; do not guess."}},"required":["prompt"],"additionalProperties":False}}},
     ]
 
 
@@ -1563,7 +1653,7 @@ answer. Current India date/time: {now.isoformat()}. User display name: {name or 
 {voice_instruction}
 {visual_instruction}
 
-AVAILABLE TOOLS: reminder tools operate only on the signed-in user's account. The generate_image tool creates an image using Cloudflare Workers AI; call it only for explicit image-generation requests.
+AVAILABLE TOOLS: reminder tools operate only on the signed-in user's account. For explicit textbook, geometry, or technical diagram requests, use render_diagram to create a deterministic diagram from normalized shapes and labels. For creative pictures and illustrations, use generate_image with Cloudflare Workers AI.
 Use them when relevant. Never invent reminder IDs or claim a tool ran when it did not. Resolve relative
 calendar dates using the current India date. If a reminder's date or time is unclear, ask a question
 instead of guessing. Never guess medicine names, doses, or medical instructions. Only create a reminder
@@ -1594,7 +1684,7 @@ services or a qualified professional."""
     max_tool_rounds = 4
     for round_index in range(max_tool_rounds):
         selected_tool_choice = (
-            {"type": "function", "function": {"name": "generate_image"}}
+            {"type": "function", "function": {"name": "render_diagram" if is_precision_diagram_request(user_prompt) else "generate_image"}}
             if explicit_image_request and round_index == 0 else "auto"
         )
         response = groq_client.chat.completions.create(
@@ -1628,9 +1718,24 @@ services or a qualified professional."""
                 arguments = json.loads(call.function.arguments or "{}")
                 if not isinstance(arguments, dict):
                     raise ValueError("Tool arguments must be a JSON object.")
+                if tool_name == "render_diagram":
+                    # The structured renderer draws actual geometry; no diffusion model is involved.
+                    diagram_bytes = render_structured_diagram(arguments)
+                    st.session_state["agent_generated_image_bytes"] = diagram_bytes
+                    return "Your diagram has been rendered from structured shapes and labels and attached below."
                 if tool_name == "generate_image":
+                    image_tool_prompt = str(arguments.get("prompt") or user_prompt)
+                    if has_visual_evidence:
+                        # Do not rely on the chat model to remember to copy the
+                        # attached-photo evidence into its tool arguments.
+                        evidence = str(user_prompt).split(
+                            "[VISUAL EVIDENCE FROM ATTACHED PHOTO]", 1
+                        )[1].strip()
+                        image_tool_prompt += (
+                            "\n\n[VISUAL EVIDENCE FROM ATTACHED PHOTO]\n" + evidence
+                        )
                     image_bytes = generate_cloudflare_image(
-                        arguments.get("prompt") or user_prompt, language=language, name=name
+                        image_tool_prompt, language=language, name=name
                     )
                     st.session_state["agent_generated_image_bytes"] = image_bytes
                     # Return immediately: do not let the model substitute a description for the image.
@@ -1638,11 +1743,11 @@ services or a qualified professional."""
                 else:
                     result = _execute_reminder_tool(tool_name, arguments, user_email)
             except (TypeError, ValueError, json.JSONDecodeError) as exc:
-                if tool_name == "generate_image":
-                    raise RuntimeError(f"Image request could not be processed: {exc}") from exc
+                if tool_name in ("generate_image", "render_diagram"):
+                    raise RuntimeError(f"Visual request could not be processed: {exc}") from exc
                 result = {"ok": False, "message": f"Invalid tool arguments; no action was taken ({exc})."}
             except Exception as exc:
-                if tool_name == "generate_image":
+                if tool_name in ("generate_image", "render_diagram"):
                     raise
                 result = {"ok": False, "message": f"Tool execution failed: {type(exc).__name__}: {exc}"}
             messages.append({
@@ -2557,9 +2662,8 @@ def companion_page(client):
                             + "Treat it as the available visual evidence and answer the user's question using it.\n"
                             + image_context
                         )
-                    if image_context:
-                        # Photo Q&A does not need a reminder/image-generation tool.
-                        # Use a plain Groq completion with the extracted visual evidence.
+                    if image_context and not is_image_generation_request(clean_prompt):
+                        # Ordinary photo questions keep the existing, working vision-Q&A path.
                         answer = answer_from_visual_evidence(
                             user_question=clean_prompt,
                             visual_evidence=image_context,
@@ -2567,6 +2671,10 @@ def companion_page(client):
                             name=st.session_state.user["name"],
                         )
                     else:
+                        # If the user asks for an image based on an attached photo,
+                        # send the extracted evidence through the image tool path too.
+                        # This fixes the previous split where photo context bypassed
+                        # the image tool entirely.
                         answer = careloop_agent(
                             client=client,
                             user_prompt=agent_prompt,
