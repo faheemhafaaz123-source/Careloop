@@ -3,6 +3,7 @@ import json
 import re
 import sqlite3
 import hashlib
+import random
 import secrets
 import hmac
 import base64
@@ -267,6 +268,7 @@ UI_EN = {
     "dashboard": "Dashboard",
     "companion": "AI Companion",
     "quiz": "Quick Quiz",
+    "games": "Grandparents' Games",
     "reminders": "Reminders",
     "profile": "Profile",
     "user_management": "User Management",
@@ -2869,6 +2871,144 @@ Avoid duplicate questions. Check that every answer index is correct. Do not use 
             st.markdown(f"## {tr('score')}: {score} / {len(st.session_state.quiz)}")
 
 
+
+def grandparents_games_page():
+    """Offline-first games for older adults, with optional Groq-powered challenges."""
+    st.markdown("## 🎮 " + tr("games"))
+    st.caption("Large, simple games. Memory and number puzzles work offline; AI challenges need an internet connection.")
+    if st.button("🔊 Hear game instructions", key="grandparent_game_speak"):
+        speech_locales = {
+            "English": "en-IN", "Kannada": "kn-IN", "Hindi": "hi-IN", "Tamil": "ta-IN",
+            "Telugu": "te-IN", "Malayalam": "ml-IN", "Bengali": "bn-IN", "Marathi": "mr-IN",
+            "Gujarati": "gu-IN", "Punjabi": "pa-IN", "Arabic": "ar-SA", "French": "fr-FR",
+            "Spanish": "es-ES", "German": "de-DE", "Japanese": "ja-JP",
+        }
+        speech_lang = speech_locales.get(st.session_state.get("language", "English"), "en-IN")
+        components.html(
+            "<script>const u=new SpeechSynthesisUtterance(" + json.dumps(
+                "Welcome to Careloop games. Choose Memory Match to find matching pictures, "
+                "or Number Challenge to find the missing number. Online Challenge needs internet."
+            ) + ");u.lang=" + json.dumps(speech_lang) + ";u.rate=0.9;speechSynthesis.cancel();speechSynthesis.speak(u);</script>",
+            height=0,
+        )
+    memory_tab, number_tab, online_tab = st.tabs(["🧠 Memory Match", "🔢 Number Challenge", "✨ Online Challenge"])
+
+    with memory_tab:
+        st.write("Find the matching pairs. Tap two cards at a time.")
+        symbols = ["🌼", "🍎", "🐦", "⭐", "🎵", "🏡"]
+        if st.button("Start / Restart Memory Match", key="memory_restart", use_container_width=True):
+            deck = symbols * 2
+            random.shuffle(deck)
+            st.session_state.memory_deck = deck
+            st.session_state.memory_open = []
+            st.session_state.memory_matched = []
+            st.session_state.memory_moves = 0
+        if "memory_deck" not in st.session_state:
+            deck = symbols * 2
+            random.shuffle(deck)
+            st.session_state.memory_deck = deck
+            st.session_state.memory_open = []
+            st.session_state.memory_matched = []
+            st.session_state.memory_moves = 0
+        deck = st.session_state.memory_deck
+        opened = st.session_state.memory_open
+        matched = st.session_state.memory_matched
+        cols = st.columns(4)
+        for idx, symbol in enumerate(deck):
+            shown = idx in opened or idx in matched
+            with cols[idx % 4]:
+                if st.button(symbol if shown else "❔", key=f"memory_card_{idx}", use_container_width=True, disabled=idx in matched or idx in opened):
+                    if len(opened) >= 2:
+                        opened = []
+                    opened.append(idx)
+                    st.session_state.memory_open = opened
+                    if len(opened) == 2:
+                        st.session_state.memory_moves += 1
+                        if deck[opened[0]] == deck[opened[1]]:
+                            st.session_state.memory_matched = matched + opened
+                    st.rerun()
+        st.caption(f"Moves: {st.session_state.memory_moves} · Pairs found: {len(st.session_state.memory_matched) // 2} / 6")
+        if len(st.session_state.memory_matched) == 12:
+            st.success("Wonderful! You found every pair.")
+        elif len(opened) == 2 and deck[opened[0]] != deck[opened[1]]:
+            st.info("Those cards do not match. Tap another card to continue.")
+
+    with number_tab:
+        st.write("Find the missing number in the pattern.")
+        puzzles = [
+            {"q": "2, 4, 6, 8, ?", "opts": ["9", "10", "12", "14"], "a": "10", "why": "The numbers increase by 2 each time."},
+            {"q": "5, 10, 15, 20, ?", "opts": ["22", "24", "25", "30"], "a": "25", "why": "The numbers increase by 5 each time."},
+            {"q": "1, 2, 4, 8, ?", "opts": ["10", "12", "16", "18"], "a": "16", "why": "Each number is doubled."},
+            {"q": "20, 18, 16, 14, ?", "opts": ["10", "11", "12", "13"], "a": "12", "why": "The numbers decrease by 2 each time."},
+            {"q": "3, 6, 9, 12, ?", "opts": ["13", "14", "15", "18"], "a": "15", "why": "The numbers increase by 3 each time."},
+        ]
+        if st.button("New Number Puzzle", key="number_new", use_container_width=True) or "number_puzzle" not in st.session_state:
+            st.session_state.number_puzzle = random.choice(puzzles)
+            st.session_state.pop("number_answer", None)
+        puzzle = st.session_state.number_puzzle
+        st.markdown(f"### {puzzle['q']}")
+        answer = st.radio("Choose the missing number", puzzle["opts"], key="number_choice", horizontal=True)
+        if st.button("Check Answer", key="number_check"):
+            st.session_state.number_answer = answer
+        if "number_answer" in st.session_state:
+            if st.session_state.number_answer == puzzle["a"]:
+                st.success("Correct! " + puzzle["why"])
+            else:
+                st.warning("Not quite. The answer is " + puzzle["a"] + ". " + puzzle["why"])
+
+    with online_tab:
+        st.write("Create fresh questions in the selected Careloop language. This needs internet and GROQ_API_KEY.")
+        topic = st.text_input("Topic", value="old memories, music and everyday knowledge", key="grandparent_game_topic")
+        if st.button("Create Online Game", key="grandparent_online_create", use_container_width=True):
+            if not topic.strip():
+                st.warning("Enter a topic first.")
+            else:
+                prompt = (
+                    "Create 5 friendly, respectful multiple-choice questions for older adults.\
+"
+                    f"Topic: {topic}\
+Language: {st.session_state.get('language', 'English')}\
+"
+                    'Use simple wording, avoid medical or distressing topics, and return ONLY JSON: ' 
+                    '{"questions":[{"question":"...","options":["...","...","...","..."],"answer":0,"explanation":"..."}]}. ' 
+                    'The answer must be the zero-based index.'
+                )
+                with st.spinner("Creating your game..."):
+                    try:
+                        raw = generate_quiz_content_with_retry(None, prompt)
+                        raw = raw.removeprefix("```json").removeprefix("```").removesuffix("```").strip()
+                        data = json.loads(raw)
+                        questions = data.get("questions", []) if isinstance(data, dict) else []
+                        if len(questions) != 5:
+                            raise ValueError("The AI did not return exactly five questions.")
+                        for item in questions:
+                            if (not isinstance(item, dict) or not isinstance(item.get("question"), str)
+                                or not isinstance(item.get("options"), list) or len(item["options"]) != 4
+                                or not isinstance(item.get("answer"), int) or isinstance(item.get("answer"), bool)
+                                or item["answer"] not in range(4)):
+                                raise ValueError("The AI returned an invalid question format.")
+                        st.session_state.grandparent_online_questions = questions
+                    except Exception as exc:
+                        st.error(f"Online game unavailable: {exc}. Offline games are still available.")
+        questions = st.session_state.get("grandparent_online_questions", [])
+        if questions:
+            with st.form("grandparent_online_game_form"):
+                picks = []
+                for i, item in enumerate(questions):
+                    st.write(f"**{i + 1}. {item['question']}**")
+                    picks.append(st.radio("Choose an answer", item["options"], key=f"gp_online_{i}", index=None))
+                submitted = st.form_submit_button("Check Game Answers")
+            if submitted:
+                score = 0
+                for item, pick in zip(questions, picks):
+                    if pick == item["options"][item["answer"]]:
+                        score += 1
+                        st.success("Correct! " + str(item.get("explanation", "")))
+                    else:
+                        st.info("Answer: " + item["options"][item["answer"]] + ". " + str(item.get("explanation", "")))
+                st.markdown(f"### Your score: {score} / {len(questions)}")
+
+
 def _careloop_beep_wav():
     """Create a short, gentle reminder beep in memory (no external audio file)."""
     import math
@@ -3227,7 +3367,7 @@ def main():
 
         pages = [
             tr("dashboard"), tr("companion"), "🎧 Live Voice", tr("quiz"),
-            tr("reminders"), tr("profile"),
+            tr("reminders"), tr("games"), tr("profile"),
         ]
         if st.session_state.get("is_creator", False):
             pages.append(tr("user_management"))
@@ -3245,6 +3385,10 @@ def main():
             for key in ["chat_history", "chat_owner_key", "active_conversation_id", "chat_history_loaded", "chat_storage_error"]:
                 st.session_state.pop(key, None)
             st.rerun()
+
+    if page == tr("games"):
+        grandparents_games_page()
+        return
 
     if not client:
         st.error(tr("api_key_missing"))
