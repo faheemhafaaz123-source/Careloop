@@ -2157,6 +2157,9 @@ def auth_screen(client):
     st.subheader(tr("creator_access"))
     creator_code = st.text_input(tr("creator_code"), type="password", key="creator_access_code")
     if st.button(tr("enter_creator"), use_container_width=True):
+        # Streamlit Cloud reads its dashboard Secrets; local Streamlit reads
+        # .streamlit/secrets.toml. Environment variables are a safe fallback for
+        # local launches and deployment platforms that inject secrets as env vars.
         try:
             expected = st.secrets.get("CREATOR_ACCESS_CODE", "")
             creator_name = st.secrets.get("CREATOR_NAME", "Careloop Creator")
@@ -2166,9 +2169,17 @@ def auth_screen(client):
             creator_name = "Careloop Creator"
             creator_email = "creator@careloop.local"
 
+        expected = str(expected or os.getenv("CREATOR_ACCESS_CODE", "")).strip()
+        creator_name = str(creator_name or os.getenv("CREATOR_NAME", "Careloop Creator")).strip()
+        creator_email = str(creator_email or os.getenv("CREATOR_EMAIL", "creator@careloop.local")).strip()
+        supplied_code = str(creator_code or "").strip()
+
         if not expected:
-            st.error(tr("creator_config_missing"))
-        elif hmac.compare_digest(creator_code, str(expected)):
+            st.error(
+                "Creator access is not configured on this server. Set CREATOR_ACCESS_CODE "
+                "in Streamlit Cloud → Settings → Secrets, or in .streamlit/secrets.toml locally."
+            )
+        elif hmac.compare_digest(supplied_code, expected):
             st.session_state.user = {"name": creator_name, "email": creator_email}
             st.session_state.is_creator = True
             st.rerun()
@@ -3190,10 +3201,14 @@ def local_ai_page():
             model_data = json.loads(response.read().decode("utf-8"))
         models = [item.get("name", "") for item in model_data.get("models", []) if item.get("name")]
     except Exception as exc:
-        st.error("Careloop cannot reach Ollama from this Streamlit server.")
+        st.warning("Ollama is not available to this Careloop server.")
         st.markdown(
-            "Start Ollama on this same computer, then run Careloop locally with `streamlit run streamlit_app.py`. "
-            "A Streamlit Cloud server cannot access Ollama running on your Mac's `localhost`."
+            "Local AI works when Careloop and Ollama run on the same computer. "
+            "On your Mac, start Ollama and launch Careloop with "
+            "`python3 -m streamlit run streamlit_app.py`. "
+            "On Streamlit Cloud, this section remains visible, but the cloud server "
+            "cannot access Ollama installed on your Mac's `localhost`. Cloud chat "
+            "continues to use your configured Groq/Gemini services."
         )
         with st.expander("Connection details"):
             st.code(f"OLLAMA_HOST={ollama_base}\n{type(exc).__name__}: {exc}")
