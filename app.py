@@ -928,10 +928,26 @@ def init_db():
             ("last_taken_date", "TEXT"),
             ("snooze_until", "TEXT"),
             ("last_alert_key", "TEXT"),
+            ("repeat_days", "TEXT NOT NULL DEFAULT ''"),
+            ("dose_label", "TEXT NOT NULL DEFAULT ''"),
+            ("stock_remaining", "INTEGER"),
+            ("stock_threshold", "INTEGER"),
         ]:
             if column not in reminder_cols:
                 conn.execute(f"ALTER TABLE reminders ADD COLUMN {column} {declaration}")
                 reminder_cols.add(column)
+
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS reminder_history (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                email TEXT NOT NULL,
+                reminder_id INTEGER,
+                title TEXT NOT NULL,
+                action TEXT NOT NULL,
+                action_at TEXT NOT NULL,
+                note TEXT DEFAULT ''
+            )
+        """)
 
         conn.execute("""
             CREATE TABLE IF NOT EXISTS translation_cache (
@@ -3089,201 +3105,202 @@ def _careloop_beep_wav():
 
 @st.fragment(run_every="5s")
 def reminders_page():
+    """Medication reminders with editing, weekday repeats, dose slots and history."""
     st.markdown("## 💊 " + tr("reminders"))
     st.divider()
-    st.caption("Medicine reminders use India Standard Time (IST). Keep this page open and active for in-page sound alerts.")
-
-    form_now = datetime.now(ZoneInfo("Asia/Kolkata"))
-    # Default to the next 5-minute boundary, not 9:00 AM (which may already have passed).
-    default_time_dt = form_now.replace(second=0, microsecond=0)
-    default_time_dt += timedelta(minutes=(5 - default_time_dt.minute % 5))
-    default_reminder_time = default_time_dt.time()
-
-    with st.form("reminder_form", clear_on_submit=True):
-        title = st.text_input("Medicine or reminder name", placeholder="e.g. Vitamin tablet")
-        reminder_date = st.date_input(tr("date"), value=form_now.date())
-        # Use separate selectors so the time is always displayed in 12-hour format,
-        # independent of the browser or operating-system locale.
-        default_hour_12 = default_reminder_time.hour % 12 or 12
-        default_minute = default_reminder_time.minute
-        default_period = "AM" if default_reminder_time.hour < 12 else "PM"
-        time_cols = st.columns([1, 1, 1])
-        with time_cols[0]:
-            selected_hour = st.selectbox(
-                "Hour", list(range(1, 13)), index=default_hour_12 - 1,
-                format_func=lambda value: f"{value:02d}"
-            )
-        with time_cols[1]:
-            selected_minute = st.selectbox(
-                "Minute", list(range(60)), index=default_minute,
-                format_func=lambda value: f"{value:02d}"
-            )
-        with time_cols[2]:
-            selected_period = st.selectbox(
-                "AM / PM", ["AM", "PM"], index=0 if default_period == "AM" else 1
-            )
-        hour_24 = selected_hour % 12
-        if selected_period == "PM":
-            hour_24 += 12
-        reminder_time = dt_time(hour_24, selected_minute)
-        repeat_rule = st.selectbox("Repeat", ["Once", "Every day"])
-        added = st.form_submit_button(tr("add_reminder"), use_container_width=True)
-
-    if added:
-        if not title.strip():
-            st.warning("Enter a medicine or reminder name first.")
-        else:
-            selected_dt = datetime.combine(reminder_date, reminder_time).replace(tzinfo=ZoneInfo("Asia/Kolkata"))
-            save_now = datetime.now(ZoneInfo("Asia/Kolkata"))
-            if selected_dt <= save_now:
-                st.error("Choose a future time. This reminder time has already passed today.")
-            else:
-                email_for_save = st.session_state.user["email"].strip().lower()
-                created_at_text = save_now.isoformat()
-                reminder_time_text = reminder_time.strftime("%H:%M")
-                with db() as conn:
-                    cursor = conn.execute("""
-                        INSERT INTO reminders
-                        (email,title,reminder_date,created_at,reminder_time,repeat_rule,status,last_alert_key)
-                        VALUES(?,?,?,?,?,?, 'Pending', NULL)
-                    """, (
-                        email_for_save, title.strip(),
-                        reminder_date.isoformat(), created_at_text,
-                        reminder_time_text, repeat_rule
-                    ))
-                    new_reminder_id = cursor.lastrowid
-                synced = sync_reminder_to_firestore(
-                    email_for_save, new_reminder_id, title.strip(),
-                    reminder_date.isoformat(), created_at_text,
-                    reminder_time_text, repeat_rule, "Pending"
-                )
-                if synced:
-                    st.success("Reminder saved to Careloop and synced to Firestore.")
-                else:
-                    st.warning("Reminder saved on this app, but Firestore sync failed. Check Firebase Secrets and Streamlit logs before relying on scheduled notifications.")
-
+    st.caption("All reminder times use India Standard Time (IST).")
+    email = st.session_state.user["email"].strip().lower()
     now = datetime.now(ZoneInfo("Asia/Kolkata"))
     today_text = now.date().isoformat()
-    email = st.session_state.user["email"]
-    with db() as conn:
-        rows = conn.execute("""
-            SELECT id,title,reminder_date,reminder_time,repeat_rule,status,
-                   last_taken_date,snooze_until,last_alert_key,created_at
-            FROM reminders
-            WHERE email=?
-            ORDER BY reminder_date ASC, reminder_time ASC
-        """, (email,)).fetchall()
+    weekdays = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
 
-    due_now = []
-    if rows:
-        st.markdown("### Your reminders")
-        for (reminder_id, title, due_date, due_time, repeat_rule, status,
-             last_taken, snooze_until, last_alert_key, created_at) in rows:
-            is_daily = repeat_rule == "Every day"
-            date_matches = (due_date == today_text) or (is_daily and due_date <= today_text)
-            taken_today = last_taken == today_text
-            if (status != "Taken" or is_daily) and date_matches and not taken_today:
-                try:
-                    scheduled_time = datetime.strptime(due_time or "09:00", "%H:%M").time()
-                    scheduled = datetime.combine(now.date(), scheduled_time).replace(tzinfo=now.tzinfo)
-                    created = datetime.fromisoformat(created_at) if created_at else scheduled
-                    if created.tzinfo is None:
-                        created = created.replace(tzinfo=now.tzinfo)
-                    snooze_dt = datetime.fromisoformat(snooze_until) if snooze_until else None
-                    if snooze_dt and snooze_dt.tzinfo is None:
-                        snooze_dt = snooze_dt.replace(tzinfo=now.tzinfo)
-
-                    alert_key = None
-                    # A newly-created reminder must not ring immediately just because
-                    # its chosen time is earlier than the current time.
-                    if snooze_dt and snooze_dt <= now:
-                        alert_key = "snooze:" + snooze_until
-                    elif snooze_dt is None and created <= scheduled and now >= scheduled:
-                        alert_key = "scheduled:" + today_text
-
-                    if alert_key and alert_key != last_alert_key:
-                        due_now.append((reminder_id, title, alert_key))
-                except (ValueError, TypeError):
-                    pass
-
-            status_text = "Taken" if (status == "Taken" and not is_daily) or (is_daily and taken_today) else "Pending"
-            repeat_text = "Daily" if is_daily else "Once"
-            snooze_text = ""
-            if snooze_until:
-                try:
-                    snooze_dt_display = datetime.fromisoformat(snooze_until)
-                    if snooze_dt_display > now:
-                        snooze_text = f" · Snoozed until {snooze_dt_display.strftime('%I:%M %p')}"
-                except ValueError:
-                    pass
-
-            with st.container(border=True):
-                left, right = st.columns([4, 2])
-                left.markdown(f"**{title}**")
-                left.write(f"{due_date} · {due_time or '09:00'} · {repeat_text}")
-                left.caption(f"Status: {status_text}{snooze_text}")
-                if status_text != "Taken":
-                    if right.button("Taken", key=f"taken_{reminder_id}", use_container_width=True):
-                        with db() as conn:
-                            if is_daily:
-                                conn.execute("UPDATE reminders SET last_taken_date=?, snooze_until=NULL WHERE id=? AND email=?", (today_text, reminder_id, email))
-                            else:
-                                conn.execute("UPDATE reminders SET status='Taken', snooze_until=NULL WHERE id=? AND email=?", (reminder_id, email))
-                        sync_reminder_to_firestore(
-                            email, reminder_id, title, due_date, created_at,
-                            due_time, repeat_rule,
-                            "Taken" if not is_daily else status,
-                            last_taken_date=today_text if is_daily else last_taken,
-                            snooze_until=None, last_alert_key=last_alert_key
-                        )
-                        st.rerun()
-                    if right.button("Snooze 10 min", key=f"snooze_{reminder_id}", use_container_width=True):
-                        until = (now + timedelta(minutes=10)).isoformat()
-                        with db() as conn:
-                            conn.execute("UPDATE reminders SET snooze_until=?, last_alert_key=NULL WHERE id=? AND email=?", (until, reminder_id, email))
-                        sync_reminder_to_firestore(
-                            email, reminder_id, title, due_date, created_at,
-                            due_time, repeat_rule, status,
-                            last_taken_date=last_taken, snooze_until=until,
-                            last_alert_key=None
-                        )
-                        st.rerun()
-                else:
-                    right.caption("Completed")
-                if st.button(tr("delete"), key=f"delete_{reminder_id}"):
+    with st.expander("➕ Add medicine reminder", expanded=False):
+        with st.form("reminder_form_v2", clear_on_submit=True):
+            title = st.text_input("Medicine or reminder name", placeholder="e.g. Vitamin tablet")
+            reminder_date = st.date_input("Start date", value=now.date())
+            repeat_rule = st.selectbox("Repeat schedule", ["Once", "Every day", "Selected weekdays"])
+            repeat_days = st.multiselect("Repeat on weekdays", weekdays, default=[], disabled=repeat_rule != "Selected weekdays")
+            dose_slots = st.multiselect("Dose times", ["Morning · 08:00", "Afternoon · 13:00", "Evening · 18:00", "Night · 21:00", "Custom time"], default=["Morning · 08:00"])
+            custom_time_text = st.text_input("Custom time(s), 24-hour format, comma separated", placeholder="09:30, 20:15")
+            c1, c2 = st.columns(2)
+            stock_remaining = c1.number_input("Medicine units remaining (0 = not tracked)", min_value=0, value=0, step=1)
+            stock_threshold = c2.number_input("Low-stock warning at", min_value=0, value=5, step=1)
+            add = st.form_submit_button("Save reminder", use_container_width=True)
+        if add:
+            if not title.strip():
+                st.error("Enter a medicine or reminder name.")
+            elif repeat_rule == "Selected weekdays" and not repeat_days:
+                st.error("Select at least one weekday.")
+            elif not dose_slots:
+                st.error("Select at least one dose time.")
+            else:
+                slot_map = {"Morning · 08:00": ("Morning", "08:00"), "Afternoon · 13:00": ("Afternoon", "13:00"), "Evening · 18:00": ("Evening", "18:00"), "Night · 21:00": ("Night", "21:00")}
+                selected_times, invalid_time = [], False
+                for slot in dose_slots:
+                    if slot == "Custom time":
+                        for raw in custom_time_text.split(","):
+                            raw = raw.strip()
+                            if raw:
+                                try:
+                                    selected_times.append(("Custom", datetime.strptime(raw, "%H:%M").strftime("%H:%M")))
+                                except ValueError:
+                                    st.error(f"Invalid custom time: {raw}. Use HH:MM, such as 09:30.")
+                                    invalid_time = True
+                    else:
+                        selected_times.append(slot_map[slot])
+                if not invalid_time and selected_times:
+                    selected_times = list(dict.fromkeys(selected_times))
+                    created, saved = now.isoformat(), 0
                     with db() as conn:
-                        conn.execute("DELETE FROM reminders WHERE id=? AND email=?", (reminder_id, email))
-                    delete_reminder_from_firestore(email, reminder_id)
+                        for dose_label, time_text in selected_times:
+                            scheduled = datetime.combine(reminder_date, datetime.strptime(time_text, "%H:%M").time()).replace(tzinfo=now.tzinfo)
+                            if repeat_rule == "Once" and scheduled <= now:
+                                st.error(f"{time_text} has already passed. Choose a future time or a repeating schedule.")
+                                continue
+                            cur = conn.execute("""INSERT INTO reminders
+                                (email,title,reminder_date,created_at,reminder_time,repeat_rule,status,last_alert_key,repeat_days,dose_label,stock_remaining,stock_threshold)
+                                VALUES(?,?,?,?,?,?, 'Pending', NULL,?,?,?,?)""",
+                                (email,title.strip(),reminder_date.isoformat(),created,time_text,repeat_rule,
+                                 ",".join(str(weekdays.index(d)) for d in repeat_days),dose_label,
+                                 int(stock_remaining) if stock_remaining > 0 else None,
+                                 int(stock_threshold) if stock_remaining > 0 else None))
+                            sync_reminder_to_firestore(email,cur.lastrowid,title.strip(),reminder_date.isoformat(),created,time_text,repeat_rule,"Pending")
+                            saved += 1
+                    if saved:
+                        st.success(f"Saved {saved} dose reminder(s).")
+                        st.rerun()
+
+    with db() as conn:
+        rows = conn.execute("""SELECT id,title,reminder_date,reminder_time,repeat_rule,status,last_taken_date,snooze_until,last_alert_key,created_at,repeat_days,dose_label,stock_remaining,stock_threshold
+            FROM reminders WHERE LOWER(email)=LOWER(?) ORDER BY reminder_date,reminder_time,title""",(email,)).fetchall()
+
+    due_now, pending_count, missed_count, taken_count = [], 0, 0, 0
+    st.markdown("### Your medicine schedule")
+    if not rows:
+        st.info("No reminders yet. Add your first medicine reminder above.")
+    for row in rows:
+        rid, med, due_date, due_time, repeat_rule, status, last_taken, snooze_until, last_alert_key, created_at, repeat_days_text, dose_label, stock, threshold = row
+        repeat_days_set = set((repeat_days_text or "").split(",")) if repeat_days_text else set()
+        applies_today = due_date <= today_text and (
+            repeat_rule == "Every day"
+            or (repeat_rule == "Selected weekdays" and str(now.weekday()) in repeat_days_set)
+            or (repeat_rule == "Once" and due_date == today_text)
+        )
+        scheduled_time = datetime.strptime(due_time or "09:00", "%H:%M").time()
+        scheduled_today = datetime.combine(now.date(), scheduled_time).replace(tzinfo=now.tzinfo)
+        try:
+            created_dt = datetime.fromisoformat(created_at) if created_at else scheduled_today
+            if created_dt.tzinfo is None:
+                created_dt = created_dt.replace(tzinfo=now.tzinfo)
+        except ValueError:
+            created_dt = scheduled_today
+        if due_date == today_text and created_dt > scheduled_today:
+            applies_today = False
+        taken_today = last_taken == today_text
+        try:
+            snooze_dt = datetime.fromisoformat(snooze_until) if snooze_until else None
+            if snooze_dt and snooze_dt.tzinfo is None:
+                snooze_dt = snooze_dt.replace(tzinfo=now.tzinfo)
+        except ValueError:
+            snooze_dt = None
+        is_due = applies_today and now >= scheduled_today and not taken_today and status != "Taken"
+        is_missed = is_due and (now-scheduled_today) >= timedelta(hours=2) and not (snooze_dt and snooze_dt > now)
+        if is_due and not is_missed:
+            alert_key = ("snooze:"+snooze_until) if snooze_dt and snooze_dt <= now else ("scheduled:"+today_text)
+            if alert_key != last_alert_key:
+                due_now.append((rid,med,alert_key))
+        if taken_today or (status == "Taken" and repeat_rule == "Once"):
+            taken_count += 1; display_status = "Taken"
+        elif is_missed:
+            missed_count += 1; display_status = "Missed"
+        elif is_due:
+            pending_count += 1; display_status = "Due now"
+        else:
+            pending_count += 1; display_status = "Upcoming"
+
+        with st.container(border=True):
+            head, actions = st.columns([4,2])
+            head.markdown(f"**{med}**" + (f" — {dose_label}" if dose_label else ""))
+            head.caption(f"{due_date} · {scheduled_time.strftime('%I:%M %p')} · {repeat_rule}")
+            if repeat_rule == "Selected weekdays" and repeat_days_set:
+                head.caption("Repeats: "+", ".join(weekdays[int(x)] for x in sorted(repeat_days_set) if x.isdigit() and int(x)<7))
+            head.write({"Taken":"🟢","Missed":"🔴","Due now":"🟠","Upcoming":"🔵"}.get(display_status,"⚪")+f" **{display_status}**")
+            if snooze_dt and snooze_dt > now:
+                head.caption("Snoozed until "+snooze_dt.strftime("%I:%M %p"))
+            if stock is not None:
+                head.caption(f"Stock remaining: {stock}"+(" · ⚠️ Low stock — refill soon" if threshold is not None and stock <= threshold else ""))
+            if display_status != "Taken":
+                if actions.button("Mark taken",key=f"reminder_taken_v2_{rid}",use_container_width=True):
+                    action_time = datetime.now(ZoneInfo("Asia/Kolkata")).isoformat()
+                    with db() as conn:
+                        conn.execute("UPDATE reminders SET last_taken_date=?,snooze_until=NULL,last_alert_key=NULL WHERE id=? AND LOWER(email)=LOWER(?)",(today_text,rid,email))
+                        if stock is not None and stock > 0:
+                            conn.execute("UPDATE reminders SET stock_remaining=MAX(0,stock_remaining-1) WHERE id=? AND LOWER(email)=LOWER(?)",(rid,email))
+                        conn.execute("INSERT INTO reminder_history(email,reminder_id,title,action,action_at) VALUES(?,?,?,?,?)",(email,rid,med,"Taken",action_time))
+                    sync_reminder_to_firestore(email,rid,med,due_date,created_at,due_time,repeat_rule,status,last_taken_date=today_text,snooze_until=None,last_alert_key=None)
                     st.rerun()
+                if actions.button("Snooze 10 min",key=f"reminder_snooze_v2_{rid}",use_container_width=True):
+                    until = (datetime.now(ZoneInfo("Asia/Kolkata"))+timedelta(minutes=10)).isoformat()
+                    with db() as conn:
+                        conn.execute("UPDATE reminders SET snooze_until=?,last_alert_key=NULL WHERE id=? AND LOWER(email)=LOWER(?)",(until,rid,email))
+                        conn.execute("INSERT INTO reminder_history(email,reminder_id,title,action,action_at) VALUES(?,?,?,?,?)",(email,rid,med,"Snoozed 10 minutes",now.isoformat()))
+                    sync_reminder_to_firestore(email,rid,med,due_date,created_at,due_time,repeat_rule,status,last_taken_date=last_taken,snooze_until=until,last_alert_key=None)
+                    st.rerun()
+            with st.expander("Edit reminder",expanded=False):
+                with st.form(f"edit_reminder_form_{rid}"):
+                    edit_title = st.text_input("Medicine name",value=med,key=f"edit_med_{rid}")
+                    edit_date = st.date_input("Start date",value=date.fromisoformat(due_date),key=f"edit_date_{rid}")
+                    edit_time = st.time_input("Dose time",value=scheduled_time,key=f"edit_time_{rid}")
+                    repeat_options = ["Once","Every day","Selected weekdays"]
+                    edit_repeat = st.selectbox("Repeat",repeat_options,index=repeat_options.index(repeat_rule) if repeat_rule in repeat_options else 0,key=f"edit_repeat_{rid}")
+                    edit_days = st.multiselect("Weekdays",weekdays,default=[weekdays[int(x)] for x in repeat_days_set if x.isdigit() and int(x)<7],key=f"edit_days_{rid}")
+                    edit_stock = st.number_input("Stock remaining (0 = not tracked)",min_value=0,value=int(stock or 0),key=f"edit_stock_{rid}")
+                    edit_threshold = st.number_input("Low-stock threshold",min_value=0,value=int(threshold if threshold is not None else 5),key=f"edit_threshold_{rid}")
+                    update = st.form_submit_button("Save changes")
+                if update:
+                    if not edit_title.strip():
+                        st.error("Medicine name cannot be empty.")
+                    elif edit_repeat == "Selected weekdays" and not edit_days:
+                        st.error("Select at least one weekday.")
+                    else:
+                        days_text = ",".join(str(weekdays.index(d)) for d in edit_days)
+                        with db() as conn:
+                            conn.execute("""UPDATE reminders SET title=?,reminder_date=?,reminder_time=?,repeat_rule=?,repeat_days=?,stock_remaining=?,stock_threshold=?,status='Pending',last_taken_date=NULL,snooze_until=NULL,last_alert_key=NULL WHERE id=? AND LOWER(email)=LOWER(?)""",
+                                (edit_title.strip(),edit_date.isoformat(),edit_time.strftime("%H:%M"),edit_repeat,days_text,edit_stock if edit_stock>0 else None,edit_threshold if edit_stock>0 else None,rid,email))
+                        sync_reminder_to_firestore(email,rid,edit_title.strip(),edit_date.isoformat(),created_at,edit_time.strftime("%H:%M"),edit_repeat,"Pending")
+                        st.success("Reminder updated."); st.rerun()
+            if actions.button("Delete",key=f"reminder_delete_v2_{rid}"):
+                with db() as conn:
+                    conn.execute("DELETE FROM reminders WHERE id=? AND LOWER(email)=LOWER(?)",(rid,email))
+                    conn.execute("INSERT INTO reminder_history(email,reminder_id,title,action,action_at) VALUES(?,?,?,?,?)",(email,rid,med,"Reminder deleted",now.isoformat()))
+                delete_reminder_from_firestore(email,rid); st.rerun()
 
+    metrics = st.columns(3)
+    metrics[0].metric("Upcoming / due",pending_count); metrics[1].metric("Missed",missed_count); metrics[2].metric("Taken",taken_count)
     if due_now:
-        # Persist the alert key before playing sound so Streamlit reruns do not
-        # replay the same alert every five seconds.
         with db() as conn:
-            for reminder_id, _title, alert_key in due_now:
-                conn.execute("UPDATE reminders SET last_alert_key=?, snooze_until=CASE WHEN ? LIKE 'snooze:%' THEN NULL ELSE snooze_until END WHERE id=? AND email=?", (alert_key, alert_key, reminder_id, email))
-        # Keep the scheduler's Firestore copy in step with the local alert state.
-        for reminder_id, _title, alert_key in due_now:
-            matching = next((row for row in rows if row[0] == reminder_id), None)
-            if matching:
-                _rid, rtitle, rdate, rtime, rrepeat, rstatus, rtaken, rsnooze, _rkey, rcreated = matching
-                sync_reminder_to_firestore(
-                    email, reminder_id, rtitle, rdate, rcreated, rtime,
-                    rrepeat, rstatus, last_taken_date=rtaken,
-                    snooze_until=None if alert_key.startswith("snooze:") else rsnooze,
-                    last_alert_key=alert_key
-                )
-        st.warning("⏰ Medicine reminder due: " + ", ".join(title for _, title, _ in due_now))
-        st.audio(_careloop_beep_wav(), format="audio/wav", autoplay=True)
-        st.caption("If your browser blocks automatic sound, press Play. This sound works only while the page is open and active.")
-    elif not rows:
-        st.info(tr("no_reminders"))
-    else:
-        st.info("No medicine is due right now.")
+            for rid, _med, alert_key in due_now:
+                conn.execute("UPDATE reminders SET last_alert_key=?,snooze_until=CASE WHEN ? LIKE 'snooze:%' THEN NULL ELSE snooze_until END WHERE id=? AND LOWER(email)=LOWER(?)",(alert_key,alert_key,rid,email))
+        st.warning("⏰ Reminder due: "+", ".join(med for _,med,_ in due_now))
+        st.audio(_careloop_beep_wav(),format="audio/wav",autoplay=True)
+        st.caption("Sound alerts require Careloop to be open and active.")
 
-    st.caption("This version checks every 5 seconds while this page is active. It does not yet send alerts when the website is closed or the phone is locked.")
-
-
+    with st.expander("📜 Dose history",expanded=False):
+        with db() as conn:
+            history = conn.execute("SELECT id,title,action,action_at FROM reminder_history WHERE LOWER(email)=LOWER(?) ORDER BY id DESC LIMIT 100",(email,)).fetchall()
+        if not history:
+            st.info("No dose history yet.")
+        for hid, htitle, action, action_at in history:
+            c1,c2 = st.columns([5,1]); c1.write(f"**{htitle}** · {action}"); c1.caption(action_at)
+            if c2.button("Delete",key=f"reminder_history_delete_{hid}"):
+                with db() as conn:
+                    conn.execute("DELETE FROM reminder_history WHERE id=? AND LOWER(email)=LOWER(?)",(hid,email))
+                st.rerun()
+        if history and st.button("Delete all reminder history",key="reminder_history_delete_all"):
+            with db() as conn:
+                conn.execute("DELETE FROM reminder_history WHERE LOWER(email)=LOWER(?)",(email,))
+            st.rerun()
+    st.info("Background push alerts while Careloop is closed or the phone is locked require a registered Firebase Cloud Messaging service worker and a scheduled backend worker. This update does not claim to deliver those alerts.")
 
 
 def life_radar_page():
