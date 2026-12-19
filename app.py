@@ -268,7 +268,6 @@ UI_EN = {
     "dashboard": "Dashboard",
     "companion": "AI Companion",
     "quiz": "Quick Quiz",
-    "games": "Grandparents' Games",
     "reminders": "Reminders",
     "profile": "Profile",
     "user_management": "User Management",
@@ -2872,142 +2871,6 @@ Avoid duplicate questions. Check that every answer index is correct. Do not use 
 
 
 
-def grandparents_games_page():
-    """Offline-first games for older adults, with optional Groq-powered challenges."""
-    st.markdown("## 🎮 " + tr("games"))
-    st.caption("Large, simple games. Memory and number puzzles work offline; AI challenges need an internet connection.")
-    if st.button("🔊 Hear game instructions", key="grandparent_game_speak"):
-        speech_locales = {
-            "English": "en-IN", "Kannada": "kn-IN", "Hindi": "hi-IN", "Tamil": "ta-IN",
-            "Telugu": "te-IN", "Malayalam": "ml-IN", "Bengali": "bn-IN", "Marathi": "mr-IN",
-            "Gujarati": "gu-IN", "Punjabi": "pa-IN", "Arabic": "ar-SA", "French": "fr-FR",
-            "Spanish": "es-ES", "German": "de-DE", "Japanese": "ja-JP",
-        }
-        speech_lang = speech_locales.get(st.session_state.get("language", "English"), "en-IN")
-        components.html(
-            "<script>const u=new SpeechSynthesisUtterance(" + json.dumps(
-                "Welcome to Careloop games. Choose Memory Match to find matching pictures, "
-                "or Number Challenge to find the missing number. Online Challenge needs internet."
-            ) + ");u.lang=" + json.dumps(speech_lang) + ";u.rate=0.9;speechSynthesis.cancel();speechSynthesis.speak(u);</script>",
-            height=0,
-        )
-    memory_tab, number_tab, online_tab = st.tabs(["🧠 Memory Match", "🔢 Number Challenge", "✨ Online Challenge"])
-
-    with memory_tab:
-        st.write("Find the matching pairs. Tap two cards at a time.")
-        symbols = ["🌼", "🍎", "🐦", "⭐", "🎵", "🏡"]
-        if st.button("Start / Restart Memory Match", key="memory_restart", use_container_width=True):
-            deck = symbols * 2
-            random.shuffle(deck)
-            st.session_state.memory_deck = deck
-            st.session_state.memory_open = []
-            st.session_state.memory_matched = []
-            st.session_state.memory_moves = 0
-        if "memory_deck" not in st.session_state:
-            deck = symbols * 2
-            random.shuffle(deck)
-            st.session_state.memory_deck = deck
-            st.session_state.memory_open = []
-            st.session_state.memory_matched = []
-            st.session_state.memory_moves = 0
-        deck = st.session_state.memory_deck
-        opened = st.session_state.memory_open
-        matched = st.session_state.memory_matched
-        cols = st.columns(4)
-        for idx, symbol in enumerate(deck):
-            shown = idx in opened or idx in matched
-            with cols[idx % 4]:
-                if st.button(symbol if shown else "❔", key=f"memory_card_{idx}", use_container_width=True, disabled=idx in matched or idx in opened):
-                    if len(opened) >= 2:
-                        opened = []
-                    opened.append(idx)
-                    st.session_state.memory_open = opened
-                    if len(opened) == 2:
-                        st.session_state.memory_moves += 1
-                        if deck[opened[0]] == deck[opened[1]]:
-                            st.session_state.memory_matched = matched + opened
-                    st.rerun()
-        st.caption(f"Moves: {st.session_state.memory_moves} · Pairs found: {len(st.session_state.memory_matched) // 2} / 6")
-        if len(st.session_state.memory_matched) == 12:
-            st.success("Wonderful! You found every pair.")
-        elif len(opened) == 2 and deck[opened[0]] != deck[opened[1]]:
-            st.info("Those cards do not match. Tap another card to continue.")
-
-    with number_tab:
-        st.write("Find the missing number in the pattern.")
-        puzzles = [
-            {"q": "2, 4, 6, 8, ?", "opts": ["9", "10", "12", "14"], "a": "10", "why": "The numbers increase by 2 each time."},
-            {"q": "5, 10, 15, 20, ?", "opts": ["22", "24", "25", "30"], "a": "25", "why": "The numbers increase by 5 each time."},
-            {"q": "1, 2, 4, 8, ?", "opts": ["10", "12", "16", "18"], "a": "16", "why": "Each number is doubled."},
-            {"q": "20, 18, 16, 14, ?", "opts": ["10", "11", "12", "13"], "a": "12", "why": "The numbers decrease by 2 each time."},
-            {"q": "3, 6, 9, 12, ?", "opts": ["13", "14", "15", "18"], "a": "15", "why": "The numbers increase by 3 each time."},
-        ]
-        if st.button("New Number Puzzle", key="number_new", use_container_width=True) or "number_puzzle" not in st.session_state:
-            st.session_state.number_puzzle = random.choice(puzzles)
-            st.session_state.pop("number_answer", None)
-        puzzle = st.session_state.number_puzzle
-        st.markdown(f"### {puzzle['q']}")
-        answer = st.radio("Choose the missing number", puzzle["opts"], key="number_choice", horizontal=True)
-        if st.button("Check Answer", key="number_check"):
-            st.session_state.number_answer = answer
-        if "number_answer" in st.session_state:
-            if st.session_state.number_answer == puzzle["a"]:
-                st.success("Correct! " + puzzle["why"])
-            else:
-                st.warning("Not quite. The answer is " + puzzle["a"] + ". " + puzzle["why"])
-
-    with online_tab:
-        st.write("Create fresh questions in the selected Careloop language. This needs internet and GROQ_API_KEY.")
-        topic = st.text_input("Topic", value="old memories, music and everyday knowledge", key="grandparent_game_topic")
-        if st.button("Create Online Game", key="grandparent_online_create", use_container_width=True):
-            if not topic.strip():
-                st.warning("Enter a topic first.")
-            else:
-                prompt = (
-                    "Create 5 friendly, respectful multiple-choice questions for older adults.\
-"
-                    f"Topic: {topic}\
-Language: {st.session_state.get('language', 'English')}\
-"
-                    'Use simple wording, avoid medical or distressing topics, and return ONLY JSON: ' 
-                    '{"questions":[{"question":"...","options":["...","...","...","..."],"answer":0,"explanation":"..."}]}. ' 
-                    'The answer must be the zero-based index.'
-                )
-                with st.spinner("Creating your game..."):
-                    try:
-                        raw = generate_quiz_content_with_retry(None, prompt)
-                        raw = raw.removeprefix("```json").removeprefix("```").removesuffix("```").strip()
-                        data = json.loads(raw)
-                        questions = data.get("questions", []) if isinstance(data, dict) else []
-                        if len(questions) != 5:
-                            raise ValueError("The AI did not return exactly five questions.")
-                        for item in questions:
-                            if (not isinstance(item, dict) or not isinstance(item.get("question"), str)
-                                or not isinstance(item.get("options"), list) or len(item["options"]) != 4
-                                or not isinstance(item.get("answer"), int) or isinstance(item.get("answer"), bool)
-                                or item["answer"] not in range(4)):
-                                raise ValueError("The AI returned an invalid question format.")
-                        st.session_state.grandparent_online_questions = questions
-                    except Exception as exc:
-                        st.error(f"Online game unavailable: {exc}. Offline games are still available.")
-        questions = st.session_state.get("grandparent_online_questions", [])
-        if questions:
-            with st.form("grandparent_online_game_form"):
-                picks = []
-                for i, item in enumerate(questions):
-                    st.write(f"**{i + 1}. {item['question']}**")
-                    picks.append(st.radio("Choose an answer", item["options"], key=f"gp_online_{i}", index=None))
-                submitted = st.form_submit_button("Check Game Answers")
-            if submitted:
-                score = 0
-                for item, pick in zip(questions, picks):
-                    if pick == item["options"][item["answer"]]:
-                        score += 1
-                        st.success("Correct! " + str(item.get("explanation", "")))
-                    else:
-                        st.info("Answer: " + item["options"][item["answer"]] + ". " + str(item.get("explanation", "")))
-                st.markdown(f"### Your score: {score} / {len(questions)}")
-
 
 def _careloop_beep_wav():
     """Create a short, gentle reminder beep in memory (no external audio file)."""
@@ -3314,6 +3177,84 @@ def creator_users_page():
     st.dataframe(table, use_container_width=True, hide_index=True)
 
 
+
+def local_ai_page():
+    """Chat with an Ollama model running on the same device as this Streamlit server."""
+    st.markdown("## 🖥️ Local AI")
+    st.caption("Runs through Ollama on this computer. Prompts and replies stay on this computer; no Groq or Gemini call is made here.")
+
+    ollama_base = os.getenv("OLLAMA_HOST", "http://127.0.0.1:11434").rstrip("/")
+    try:
+        request = urllib.request.Request(f"{ollama_base}/api/tags", headers={"Accept": "application/json"})
+        with urllib.request.urlopen(request, timeout=3) as response:
+            model_data = json.loads(response.read().decode("utf-8"))
+        models = [item.get("name", "") for item in model_data.get("models", []) if item.get("name")]
+    except Exception as exc:
+        st.error("Careloop cannot reach Ollama from this Streamlit server.")
+        st.markdown(
+            "Start Ollama on this same computer, then run Careloop locally with `streamlit run streamlit_app.py`. "
+            "A Streamlit Cloud server cannot access Ollama running on your Mac's `localhost`."
+        )
+        with st.expander("Connection details"):
+            st.code(f"OLLAMA_HOST={ollama_base}\n{type(exc).__name__}: {exc}")
+        return
+
+    if not models:
+        st.warning("Ollama is running, but no models are installed. In Terminal, run: `ollama pull qwen2.5:3b`.")
+        return
+
+    preferred = next((name for name in models if name.startswith("qwen2.5:3b")), models[0])
+    model = st.selectbox("Local model", models, index=models.index(preferred), key="local_ai_model")
+    st.caption(f"Connected to Ollama · {len(models)} model(s) available · Offline after the model is downloaded")
+
+    if "local_ai_messages" not in st.session_state:
+        st.session_state.local_ai_messages = []
+    if st.button("Clear Local AI conversation", key="clear_local_ai"):
+        st.session_state.local_ai_messages = []
+        st.rerun()
+
+    for message in st.session_state.local_ai_messages:
+        with st.chat_message(message["role"]):
+            st.markdown(message["content"])
+
+    prompt = st.chat_input("Ask Careloop Local AI…", key="local_ai_prompt")
+    if prompt:
+        st.session_state.local_ai_messages.append({"role": "user", "content": prompt})
+        with st.chat_message("user"):
+            st.markdown(prompt)
+        with st.chat_message("assistant"):
+            with st.spinner("Thinking locally…"):
+                language = st.session_state.get("language", "English")
+                system_prompt = (
+                    "You are Careloop Local AI, a helpful, careful and friendly assistant. "
+                    f"Reply in {language} unless the user explicitly requests another language. "
+                    "Be clear and age-friendly. If you are unsure, say so; never invent facts."
+                )
+                payload = {
+                    "model": model,
+                    "messages": [{"role": "system", "content": system_prompt}] + st.session_state.local_ai_messages[-16:],
+                    "stream": False,
+                    "options": {"temperature": 0.4},
+                }
+                try:
+                    request = urllib.request.Request(
+                        f"{ollama_base}/api/chat",
+                        data=json.dumps(payload).encode("utf-8"),
+                        headers={"Content-Type": "application/json"},
+                        method="POST",
+                    )
+                    with urllib.request.urlopen(request, timeout=180) as response:
+                        result = json.loads(response.read().decode("utf-8"))
+                    answer = result.get("message", {}).get("content", "").strip()
+                    if not answer:
+                        raise RuntimeError("Ollama returned an empty response.")
+                    st.markdown(answer)
+                    st.session_state.local_ai_messages.append({"role": "assistant", "content": answer})
+                except Exception as exc:
+                    st.error(f"Local AI request failed: {exc}")
+                    st.session_state.local_ai_messages.pop()
+
+
 def main():
     init_db()
     inject_css()
@@ -3367,7 +3308,7 @@ def main():
 
         pages = [
             tr("dashboard"), tr("companion"), "🎧 Live Voice", tr("quiz"),
-            tr("reminders"), tr("games"), tr("profile"),
+            tr("reminders"), "🖥️ Local AI", tr("profile"),
         ]
         if st.session_state.get("is_creator", False):
             pages.append(tr("user_management"))
@@ -3386,8 +3327,8 @@ def main():
                 st.session_state.pop(key, None)
             st.rerun()
 
-    if page == tr("games"):
-        grandparents_games_page()
+    if page == "🖥️ Local AI":
+        local_ai_page()
         return
 
     if not client:
