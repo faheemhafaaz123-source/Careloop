@@ -59,7 +59,7 @@ body{margin:0;padding:12px 4px;background:transparent;color:#241b3d}.panel{borde
  function voiceFor(locale){const vs=speechSynthesis.getVoices();const base=(locale||'en-IN').split('-')[0].toLowerCase();return vs.find(v=>v.lang.toLowerCase()===locale.toLowerCase())||vs.find(v=>v.lang.toLowerCase().startsWith(base))||null}
  function speak(text,locale){if(!text||!window.speechSynthesis){state('Speech output is unavailable in this browser.',running);return}speechSynthesis.cancel();const u=new SpeechSynthesisUtterance(text);u.lang=locale||currentLocale;u.rate=1.04;u.pitch=1;const v=voiceFor(u.lang);if(v)u.voice=v;u.onstart=()=>{speaking=true;state('Careloop is speaking…',true)};u.onend=()=>{speaking=false;if(running)beginRecording();else state('Conversation ended.',false)};u.onerror=()=>{speaking=false;if(running)beginRecording()};speechSynthesis.speak(u)}
  function mimeType(){const opts=['audio/webm;codecs=opus','audio/webm','audio/mp4'];return opts.find(x=>window.MediaRecorder&&MediaRecorder.isTypeSupported(x))||''}
- async function beginRecording(){if(!running||speaking)return;try{if(!media)media=await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:true,noiseSuppression:true,autoGainControl:true}});chunks=[];speechStarted=false;silenceSince=0;recorder=new MediaRecorder(media,mimeType()?{mimeType:mimeType()}:undefined);recorder.ondataavailable=e=>{if(e.data&&e.data.size)chunks.push(e.data)};recorder.onstop=async()=>{cancelAnimationFrame(raf);clearTimeout(maxTimer);if(!running)return;const blob=new Blob(chunks,{type:recorder.mimeType||'audio/webm'});if(blob.size<2500){beginRecording();return}state('Understanding your speech…',true);transcript.textContent='Processing your voice…';const reader=new FileReader();reader.onload=()=>{const data=String(reader.result).split(',')[1]||'';setValue({kind:'audio',id:id(),data,mime:blob.type||'audio/webm'})};reader.onerror=()=>{state('Could not read microphone audio. Try again.',true);beginRecording()};reader.readAsDataURL(blob)};recorder.start(250);state('Listening… speak now.',true);const tick=()=>{if(!running||!recorder||recorder.state!=='recording')return;const buf=new Uint8Array(analyser.fftSize);analyser.getByteTimeDomainData(buf);let sum=0;for(let i=0;i<buf.length;i++){const x=(buf[i]-128)/128;sum+=x*x}const rms=Math.sqrt(sum/buf.length);const now=Date.now();if(rms>0.018){speechStarted=true;silenceSince=0}else if(speechStarted){if(!silenceSince)silenceSince=now;if(now-silenceSince>1100){recorder.stop();return}}raf=requestAnimationFrame(tick)};source=audioCtx.createMediaStreamSource(media);analyser=audioCtx.createAnalyser();analyser.fftSize=1024;source.connect(analyser);tick();maxTimer=setTimeout(()=>{if(recorder&&recorder.state==='recording')recorder.stop()},15000)}catch(e){state('Microphone error: '+(e.message||e.name),false);running=false;startBtn.disabled=false;stopBtn.disabled=true}}
+ async function beginRecording(){if(!running||speaking)return;try{if(!media)media=await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:true,noiseSuppression:true,autoGainControl:true}});chunks=[];speechStarted=false;silenceSince=0;recorder=new MediaRecorder(media,mimeType()?{mimeType:mimeType()}:undefined);recorder.ondataavailable=e=>{if(e.data&&e.data.size)chunks.push(e.data)};recorder.onstop=async()=>{cancelAnimationFrame(raf);clearTimeout(maxTimer);if(!running)return;const blob=new Blob(chunks,{type:recorder.mimeType||'audio/webm'});if(blob.size<1500){beginRecording();return}state('Understanding your speech…',true);transcript.textContent='Processing your voice…';const reader=new FileReader();reader.onload=()=>{const data=String(reader.result).split(',')[1]||'';setValue({kind:'audio',id:id(),data,mime:blob.type||'audio/webm'})};reader.onerror=()=>{state('Could not read microphone audio. Try again.',true);beginRecording()};reader.readAsDataURL(blob)};recorder.start(250);state('Listening… speak now.',true);const tick=()=>{if(!running||!recorder||recorder.state!=='recording')return;const buf=new Uint8Array(analyser.fftSize);analyser.getByteTimeDomainData(buf);let sum=0;for(let i=0;i<buf.length;i++){const x=(buf[i]-128)/128;sum+=x*x}const rms=Math.sqrt(sum/buf.length);const now=Date.now();if(rms>0.018){speechStarted=true;silenceSince=0}else if(speechStarted){if(!silenceSince)silenceSince=now;if(now-silenceSince>650){recorder.stop();return}}raf=requestAnimationFrame(tick)};source=audioCtx.createMediaStreamSource(media);analyser=audioCtx.createAnalyser();analyser.fftSize=1024;source.connect(analyser);tick();maxTimer=setTimeout(()=>{if(recorder&&recorder.state==='recording')recorder.stop()},12000)}catch(e){state('Microphone error: '+(e.message||e.name),false);running=false;startBtn.disabled=false;stopBtn.disabled=true}}
  async function start(){try{if(!navigator.mediaDevices?.getUserMedia||!window.MediaRecorder){state('This browser does not support microphone recording. Try Chrome.',false);return}media=await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:true,noiseSuppression:true,autoGainControl:true}});audioCtx=new(window.AudioContext||window.webkitAudioContext)();await audioCtx.resume();running=true;startBtn.disabled=true;stopBtn.disabled=false;beginRecording()}catch(e){state('Microphone permission failed: '+(e.message||e.name),false)}}
  function stop(){running=false;clearTimeout(maxTimer);cancelAnimationFrame(raf);if(recorder&&recorder.state==='recording'){recorder.onstop=null;try{recorder.stop()}catch(_){}}if(media)media.getTracks().forEach(t=>t.stop());media=null;if(audioCtx){audioCtx.close().catch(()=>{});audioCtx=null}if(window.speechSynthesis)speechSynthesis.cancel();speaking=false;startBtn.disabled=false;stopBtn.disabled=true;state('Conversation ended.',false)}
  startBtn.onclick=start;stopBtn.onclick=stop;
@@ -1839,36 +1839,37 @@ local emergency services or a qualified professional. Do not invent facts."""
 
 
 def generate_live_voice_reply(transcript, language, history, name):
-    """Generate a live-voice answer with Groq token streaming.
+    """Fast, tool-free response path for ordinary Live Voice conversation.
 
-    Streamlit receives the completed text after this function returns. The browser
-    then speaks it with SpeechSynthesis. This keeps the Groq key on the server.
+    Reminder and image-generation requests continue through careloop_agent().
+    For normal conversation, avoid the tool-schema planning round-trip and keep
+    the spoken response short so the browser can begin TTS sooner.
     """
     groq_client = get_groq_client()
     if groq_client is None:
         raise RuntimeError("GROQ_API_KEY is missing. Add it in Streamlit Cloud → Settings → Secrets.")
 
-    instructions = f"""You are Careloop, a friendly, thoughtful everyday AI companion.
-The user's name is {name}. Reply in {language}. If the user explicitly asks for another
-language, follow that request. Keep spoken answers concise, natural, and easy to understand.
-Avoid markdown tables, long lists, and symbols that sound awkward when read aloud.
-Be warm but honest, practical, and age-appropriate. Do not claim to be a doctor, therapist,
-or emergency service. Do not diagnose. For urgent danger or serious symptoms, advise contacting
-local emergency services or a qualified professional. Never invent facts."""
+    instructions = f"""You are Careloop, a friendly, thoughtful multilingual voice companion.
+The user's name is {name}. The detected language of the latest utterance is {language}.
+Reply ONLY in {language}, unless the user explicitly requests another language.
+Give a direct, natural spoken answer in one short sentence, usually 8 to 25 words.
+For greetings, greet naturally in the same language. Do not describe punctuation or symbols.
+Avoid markdown, lists, headings, emojis, and text that sounds awkward when spoken.
+Be accurate, warm, practical, and age-appropriate. Do not invent facts."""
 
     messages = [{"role": "system", "content": instructions}]
-    for item in history[-8:]:
+    for item in (history or [])[-4:]:
         role = "assistant" if item.get("role") == "assistant" else "user"
         content = str(item.get("content", "")).strip()
         if content:
-            messages.append({"role": role, "content": content})
-    messages.append({"role": "user", "content": transcript})
+            messages.append({"role": role, "content": content[:1200]})
+    messages.append({"role": "user", "content": str(transcript).strip()})
 
     stream = groq_client.chat.completions.create(
         model=GROQ_MODEL,
         messages=messages,
-        max_completion_tokens=350,
-        temperature=0.5,
+        max_completion_tokens=120,
+        temperature=0.35,
         stream=True,
     )
     pieces = []
@@ -1880,6 +1881,11 @@ local emergency services or a qualified professional. Never invent facts."""
         token = getattr(delta, "content", None) if delta else None
         if token:
             pieces.append(token)
+            partial = "".join(pieces).strip()
+            # Stop after the first complete sentence; Live Voice is optimized for
+            # conversational turn-taking, not long-form spoken answers.
+            if re.search(r"[.!?।]\s*$", partial) and len(partial) >= 12:
+                break
     answer = "".join(pieces).strip()
     if not answer:
         raise ValueError("Groq returned an empty live-voice response. Please try again.")
@@ -2087,15 +2093,29 @@ def live_voice_page(client):
                 st.session_state.live_voice_detected_language = detected_language
                 add_chat_message("user", transcript)
                 st.session_state["agent_generated_image_bytes"] = None
-                answer = careloop_agent(
-                    client=client,
-                    user_prompt=transcript,
-                    user_email=st.session_state.user["email"],
-                    language=detected_language,
-                    name=st.session_state.user["name"],
-                    history=st.session_state.chat_history[:-1],
-                    voice_mode=True,
+                needs_agent_tools = (
+                    bool(REMINDER_AGENT_TRIGGER.search(transcript))
+                    or is_image_generation_request(transcript)
                 )
+                if needs_agent_tools:
+                    # Preserve the complete agent/tool workflow for reminders and images.
+                    answer = careloop_agent(
+                        client=client,
+                        user_prompt=transcript,
+                        user_email=st.session_state.user["email"],
+                        language=detected_language,
+                        name=st.session_state.user["name"],
+                        history=st.session_state.chat_history[:-1],
+                        voice_mode=True,
+                    )
+                else:
+                    # Normal conversation skips tool planning for lower latency.
+                    answer = generate_live_voice_reply(
+                        transcript=transcript,
+                        language=detected_language,
+                        history=st.session_state.chat_history[:-1],
+                        name=st.session_state.user["name"],
+                    )
                 generated_image = st.session_state.pop("agent_generated_image_bytes", None)
                 add_chat_message("assistant", answer, image_bytes=generated_image)
                 st.session_state.last_reply = answer
