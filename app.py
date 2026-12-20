@@ -121,6 +121,65 @@ with open(os.path.join(CAMERA_COMPONENT_DIR, "index.html"), "w", encoding="utf-8
     _camera_file.write(_CAMERA_COMPONENT_HTML)
 CARELOOP_CAMERA_COMPONENT = components.declare_component("careloop_camera", path=CAMERA_COMPONENT_DIR)
 
+
+# Firebase-hosted FCM companion page. The embedded Hosting page obtains the
+# browser's FCM token and forwards it to this authenticated Streamlit session.
+FCM_HOSTING_URL = "https://careloop-83216.web.app"
+FCM_COMPONENT_DIR = os.path.join(BASE_DIR, "careloop_fcm_component")
+os.makedirs(FCM_COMPONENT_DIR, exist_ok=True)
+_FCM_COMPONENT_HTML = r"""<!doctype html>
+<html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+body{font-family:system-ui,sans-serif;margin:0;color:#342653}
+.wrap{border:1px solid #e7def8;border-radius:14px;padding:14px;background:#fbf9ff}
+button{border:0;border-radius:10px;padding:10px 15px;background:#6941c6;color:white;font-weight:650;cursor:pointer}
+button:disabled{opacity:.55;cursor:wait}
+small{display:block;margin-top:8px;color:#625b70;line-height:1.45}
+iframe{width:100%;height:66px;border:0;margin-top:8px}
+</style>
+<script src="https://cdn.jsdelivr.net/npm/streamlit-component-lib@2.0.0/dist/index.min.js"></script>
+</head><body>
+<div class="wrap">
+  <button id="enable" type="button">Enable push notifications on this device</button>
+  <small id="status">Register this browser while signed in to Careloop. Allow notifications when prompted.</small>
+  <iframe id="fcmframe" title="Careloop notification registration" hidden></iframe>
+</div>
+<script>
+(function(){
+ const Streamlit=window.Streamlit;
+ const status=document.getElementById('status');
+ const btn=document.getElementById('enable');
+ const frame=document.getElementById('fcmframe');
+ const hostingUrl='https://careloop-83216.web.app';
+ let expectedOrigin='';
+ function setHeight(){if(Streamlit)Streamlit.setFrameHeight(150);}
+ btn.onclick=function(){
+   try{expectedOrigin=new URL(hostingUrl).origin;}
+   catch(e){status.textContent='The Firebase Hosting URL is invalid.';return;}
+   frame.hidden=false;
+   frame.src=hostingUrl+'/register.html?request=careloop&source=embedded';
+   status.textContent='Allow notifications in the registration panel below. Keep this Careloop page open until it confirms registration.';
+   btn.disabled=true;
+   window.setTimeout(()=>{btn.disabled=false;},10000);
+   setHeight();
+ };
+ window.addEventListener('message',function(event){
+   if(!expectedOrigin||event.origin!==expectedOrigin||event.source!==frame.contentWindow||!event.data)return;
+   if(event.data.type==='careloop-fcm-token'&&typeof event.data.token==='string'&&event.data.token.length>20){
+     status.textContent='Browser registered. Saving this device to your signed-in Careloop account…';
+     if(Streamlit){Streamlit.setComponentValue({token:event.data.token,user_agent:navigator.userAgent});}
+   }else if(event.data.type==='careloop-fcm-error'){
+     status.textContent=String(event.data.message||'Notification registration failed.');
+   }
+ });
+ if(Streamlit){Streamlit.setComponentReady();setHeight();}
+ else{status.textContent='The Streamlit component library did not load. Refresh Careloop and try again.';}
+})();
+</script></body></html>"""
+with open(os.path.join(FCM_COMPONENT_DIR, "index.html"), "w", encoding="utf-8") as _fcm_component_file:
+    _fcm_component_file.write(_FCM_COMPONENT_HTML)
+CARELOOP_FCM_COMPONENT = components.declare_component("careloop_fcm_register", path=FCM_COMPONENT_DIR)
+
 # Unified ChatGPT-like composer: thumbnail previews and message share one Send action.
 CHAT_COMPOSER_DIR = os.path.join(BASE_DIR, "careloop_chat_composer")
 os.makedirs(CHAT_COMPOSER_DIR, exist_ok=True)
@@ -394,9 +453,15 @@ def get_firestore_client():
             with open(credentials_path, "r", encoding="utf-8") as key_file:
                 service_account_info = json.load(key_file)
 
-        # Streamlit Cloud setup: firebase_service_account = """{ ... }"""
+        # Streamlit Cloud setup. The Firebase service-account JSON must be
+        # added to Streamlit Secrets separately from the GitHub Actions secret.
+        # Supported keys: firebase_service_account or FIREBASE_SERVICE_ACCOUNT_JSON.
         if service_account_info is None:
-            service_account_raw = st.secrets.get("firebase_service_account", "")
+            service_account_raw = (
+                st.secrets.get("firebase_service_account", "")
+                or st.secrets.get("FIREBASE_SERVICE_ACCOUNT_JSON", "")
+                or os.environ.get("FIREBASE_SERVICE_ACCOUNT_JSON", "")
+            )
             if service_account_raw:
                 if hasattr(service_account_raw, "get"):
                     service_account_info = dict(service_account_raw)
@@ -661,14 +726,16 @@ def firestore_reminder_document_id(email, reminder_id):
 def sync_reminder_to_firestore(email, reminder_id, title, reminder_date,
                                created_at, reminder_time, repeat_rule, status,
                                last_taken_date=None, snooze_until=None,
-                               last_alert_key=None):
+                               last_alert_key=None, repeat_days=None,
+                               dose_label=None, stock_remaining=None,
+                               stock_threshold=None):
     """Mirror one reminder into Firestore for the scheduled notification worker."""
     client = get_firestore_client()
     if client is None:
         return False
     try:
         document_id = firestore_reminder_document_id(email, reminder_id)
-        client.collection("reminders").document(document_id).set({
+        payload = {
             "reminder_id": str(reminder_id),
             "owner_email": email.strip().lower(),
             "title": title,
@@ -682,7 +749,18 @@ def sync_reminder_to_firestore(email, reminder_id, title, reminder_date,
             "last_alert_key": last_alert_key,
             "timezone": "Asia/Kolkata",
             "updated_at": datetime.now(ZoneInfo("Asia/Kolkata")).isoformat(),
-        }, merge=True)
+        }
+        # Only write optional fields when explicitly supplied. This prevents
+        # Mark-taken/Snooze calls from erasing an existing weekday schedule.
+        if repeat_days is not None:
+            payload["repeat_days"] = list(repeat_days)
+        if dose_label is not None:
+            payload["dose_label"] = dose_label or ""
+        if stock_remaining is not None:
+            payload["stock_remaining"] = stock_remaining
+        if stock_threshold is not None:
+            payload["stock_threshold"] = stock_threshold
+        client.collection("reminders").document(document_id).set(payload, merge=True)
         return True
     except Exception as exc:
         print(f"Careloop Firestore reminder sync failed: {type(exc).__name__}: {exc}")
@@ -708,16 +786,23 @@ def save_fcm_token(email, token, user_agent=""):
     if client is None or not token:
         return False
     try:
+        normalized_email = str(email).strip().lower()
         token_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
-        client.collection("notification_tokens").document(token_hash).set({
-            "owner_email": email.strip().lower(),
+        token_ref = client.collection("notification_tokens").document(token_hash)
+        existing = token_ref.get()
+        now_text = datetime.now(ZoneInfo("Asia/Kolkata")).isoformat()
+        payload = {
+            "owner_email": normalized_email,
             "token": token,
             "platform": "web",
-            "browser": user_agent[:300],
+            "browser": str(user_agent or "")[:300],
             "timezone": "Asia/Kolkata",
-            "created_at": datetime.now(ZoneInfo("Asia/Kolkata")).isoformat(),
+            "updated_at": now_text,
             "enabled": True,
-        }, merge=True)
+        }
+        if not existing.exists:
+            payload["created_at"] = now_text
+        token_ref.set(payload, merge=True)
         return True
     except Exception as exc:
         print(f"Careloop FCM token save failed: {type(exc).__name__}: {exc}")
@@ -3110,6 +3195,31 @@ def reminders_page():
     st.divider()
     st.caption("All reminder times use India Standard Time (IST).")
     email = st.session_state.user["email"].strip().lower()
+
+    st.markdown("### 🔔 Device notifications")
+    st.caption(
+        "Enable notifications separately on each device. Keep this page open until "
+        "Careloop confirms that the device has been saved to your account."
+    )
+    token_result = CARELOOP_FCM_COMPONENT(
+        key="careloop_fcm_register_widget"
+    )
+    if isinstance(token_result, dict) and token_result.get("token"):
+        token = str(token_result["token"])
+        token_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
+        saved_key = f"careloop_fcm_saved_{token_hash}"
+        if not st.session_state.get(saved_key):
+            if save_fcm_token(email, token, token_result.get("user_agent", "")):
+                st.session_state[saved_key] = True
+                st.success("This device is registered and linked to your Careloop account.")
+            else:
+                st.error(
+                    "The browser received a notification token, but Careloop could not save it. "
+                    "Check that Firebase Admin credentials are configured in Streamlit Secrets."
+                )
+        else:
+            st.success("This device is registered and linked to your Careloop account.")
+
     now = datetime.now(ZoneInfo("Asia/Kolkata"))
     today_text = now.date().isoformat()
     weekdays = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
@@ -3164,7 +3274,14 @@ def reminders_page():
                                  ",".join(str(weekdays.index(d)) for d in repeat_days),dose_label,
                                  int(stock_remaining) if stock_remaining > 0 else None,
                                  int(stock_threshold) if stock_remaining > 0 else None))
-                            sync_reminder_to_firestore(email,cur.lastrowid,title.strip(),reminder_date.isoformat(),created,time_text,repeat_rule,"Pending")
+                            sync_reminder_to_firestore(
+                                email, cur.lastrowid, title.strip(), reminder_date.isoformat(),
+                                created, time_text, repeat_rule, "Pending",
+                                repeat_days=[str(weekdays.index(day)) for day in repeat_days],
+                                dose_label=dose_label,
+                                stock_remaining=int(stock_remaining) if stock_remaining > 0 else None,
+                                stock_threshold=int(stock_threshold) if stock_remaining > 0 else None,
+                            )
                             saved += 1
                     if saved:
                         st.success(f"Saved {saved} dose reminder(s).")
@@ -3267,7 +3384,13 @@ def reminders_page():
                         with db() as conn:
                             conn.execute("""UPDATE reminders SET title=?,reminder_date=?,reminder_time=?,repeat_rule=?,repeat_days=?,stock_remaining=?,stock_threshold=?,status='Pending',last_taken_date=NULL,snooze_until=NULL,last_alert_key=NULL WHERE id=? AND LOWER(email)=LOWER(?)""",
                                 (edit_title.strip(),edit_date.isoformat(),edit_time.strftime("%H:%M"),edit_repeat,days_text,edit_stock if edit_stock>0 else None,edit_threshold if edit_stock>0 else None,rid,email))
-                        sync_reminder_to_firestore(email,rid,edit_title.strip(),edit_date.isoformat(),created_at,edit_time.strftime("%H:%M"),edit_repeat,"Pending")
+                        sync_reminder_to_firestore(
+                            email, rid, edit_title.strip(), edit_date.isoformat(),
+                            created_at, edit_time.strftime("%H:%M"), edit_repeat, "Pending",
+                            repeat_days=[str(weekdays.index(day)) for day in edit_days],
+                            stock_remaining=edit_stock if edit_stock > 0 else None,
+                            stock_threshold=edit_threshold if edit_stock > 0 else None,
+                        )
                         st.success("Reminder updated."); st.rerun()
             if actions.button("Delete",key=f"reminder_delete_v2_{rid}"):
                 with db() as conn:
