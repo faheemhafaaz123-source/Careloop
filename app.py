@@ -133,47 +133,43 @@ _FCM_COMPONENT_HTML = r"""<!doctype html>
 body{font-family:system-ui,sans-serif;margin:0;color:#342653}
 .wrap{border:1px solid #e7def8;border-radius:14px;padding:14px;background:#fbf9ff}
 button{border:0;border-radius:10px;padding:10px 15px;background:#6941c6;color:white;font-weight:650;cursor:pointer}
-button:disabled{opacity:.55;cursor:wait}
 small{display:block;margin-top:8px;color:#625b70;line-height:1.45}
-iframe{width:100%;height:66px;border:0;margin-top:8px}
-</style>
-<script src="https://cdn.jsdelivr.net/npm/streamlit-component-lib@2.0.0/dist/index.min.js"></script>
-</head><body>
+</style></head><body>
 <div class="wrap">
   <button id="enable" type="button">Enable push notifications on this device</button>
-  <small id="status">Register this browser while signed in to Careloop. Allow notifications when prompted.</small>
-  <iframe id="fcmframe" title="Careloop notification registration" hidden></iframe>
+  <small id="status">Register this device while signed in to Careloop. A separate window will open for notification permission.</small>
 </div>
 <script>
 (function(){
- const Streamlit=window.Streamlit;
  const status=document.getElementById('status');
  const btn=document.getElementById('enable');
- const frame=document.getElementById('fcmframe');
  const hostingUrl='https://careloop-83216.web.app';
- let expectedOrigin='';
- function setHeight(){if(Streamlit)Streamlit.setFrameHeight(150);}
+ const hostingOrigin=new URL(hostingUrl).origin;
+ let popup=null;
+ function send(type,payload){window.parent.postMessage({isStreamlitMessage:true,type,...payload},'*');}
  btn.onclick=function(){
-   try{expectedOrigin=new URL(hostingUrl).origin;}
-   catch(e){status.textContent='The Firebase Hosting URL is invalid.';return;}
-   frame.hidden=false;
-   frame.src=hostingUrl+'/register.html?request=careloop&source=embedded';
-   status.textContent='Allow notifications in the registration panel below. Keep this Careloop page open until it confirms registration.';
-   btn.disabled=true;
-   window.setTimeout(()=>{btn.disabled=false;},10000);
-   setHeight();
+   // Open the registration page as a top-level popup. Browsers may block
+   // Notification.requestPermission() inside a cross-origin iframe.
+   const returnOrigin=window.location.origin;
+   const url=hostingUrl+'/register.html?return_origin='+encodeURIComponent(returnOrigin);
+   popup=window.open(url,'careloopPushRegistration','popup=yes,width=560,height=680');
+   if(!popup){
+     status.textContent='Popup blocked. Allow popups for Careloop, then press this button again.';
+     return;
+   }
+   status.textContent='Registration window opened. Allow notifications there and keep this Careloop page open.';
  };
  window.addEventListener('message',function(event){
-   if(!expectedOrigin||event.origin!==expectedOrigin||event.source!==frame.contentWindow||!event.data)return;
+   if(event.origin!==hostingOrigin||!popup||event.source!==popup||!event.data)return;
    if(event.data.type==='careloop-fcm-token'&&typeof event.data.token==='string'&&event.data.token.length>20){
      status.textContent='Browser registered. Saving this device to your signed-in Careloop account…';
-     if(Streamlit){Streamlit.setComponentValue({token:event.data.token,user_agent:navigator.userAgent});}
+     send('streamlit:setComponentValue',{value:{token:event.data.token,user_agent:navigator.userAgent}});
    }else if(event.data.type==='careloop-fcm-error'){
      status.textContent=String(event.data.message||'Notification registration failed.');
    }
  });
- if(Streamlit){Streamlit.setComponentReady();setHeight();}
- else{status.textContent='The Streamlit component library did not load. Refresh Careloop and try again.';}
+ send('streamlit:componentReady',{apiVersion:1});
+ send('streamlit:setFrameHeight',{height:115});
 })();
 </script></body></html>"""
 with open(os.path.join(FCM_COMPONENT_DIR, "index.html"), "w", encoding="utf-8") as _fcm_component_file:
