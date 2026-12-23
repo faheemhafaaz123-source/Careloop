@@ -148,6 +148,14 @@ small{display:block;margin-top:8px;color:#625b70;line-height:1.45}
  let popup=null;
  function send(type,payload){window.parent.postMessage({isStreamlitMessage:true,type,...payload},'*');}
  btn.onclick=function(){
+   // iOS web push is available only to an installed Home Screen web app.
+   // The popup handoff has no window.opener in standalone mode, so use the
+   // dedicated Home Screen registration page and manual token-linking flow.
+   const isIOS=/iPhone|iPad|iPod/.test(navigator.userAgent)||(navigator.platform==='MacIntel'&&navigator.maxTouchPoints>1);
+   if(isIOS){
+     status.textContent='On iPhone/iPad, use the setup link below this panel. In Safari choose Share → Add to Home Screen, open the Careloop icon, enable notifications, then copy its token into the Link device token box.';
+     return;
+   }
    // Open the registration page as a top-level popup. Browsers may block
    // Notification.requestPermission() inside a cross-origin iframe.
    const returnOrigin=window.location.origin;
@@ -3395,12 +3403,14 @@ def reminders_page():
 
     st.markdown("### 🔔 Device notifications")
     st.caption(
-        "Enable notifications separately on each device. Keep this page open until "
-        "Careloop confirms that the device has been saved to your account."
+        "Register each device separately. On iPhone/iPad, install the Careloop notification "
+        "companion from Safari's Share menu → Add to Home Screen, open its Home Screen icon, "
+        "enable notifications, then copy the device token back here."
     )
-    token_result = CARELOOP_FCM_COMPONENT(
-        key="careloop_fcm_register_widget"
-    )
+
+    # Desktop/Android browsers can use the popup handoff. iOS Home Screen web apps
+    # use the manual token-pairing fallback because a standalone app has no window.opener.
+    token_result = CARELOOP_FCM_COMPONENT(key="careloop_fcm_register_widget")
     if isinstance(token_result, dict) and token_result.get("token"):
         token = str(token_result["token"])
         token_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
@@ -3416,6 +3426,35 @@ def reminders_page():
                 )
         else:
             st.success("This device is registered and linked to your Careloop account.")
+
+    st.markdown("**iPhone / iPad setup**")
+    st.markdown("""1. Open the registration page in Safari.
+2. Tap **Share → Add to Home Screen**.
+3. Open the new Careloop icon from the Home Screen and tap **Enable notifications**.
+4. Copy the device token shown there, return to Careloop, and paste it below.""")
+    st.link_button(
+        "Open Careloop iPhone notification setup",
+        FCM_HOSTING_URL + "/register.html",
+        use_container_width=False,
+    )
+    with st.expander("Link an iPhone/iPad device token", expanded=False):
+        manual_fcm_token = st.text_area(
+            "Paste the device token copied from the Careloop notification app",
+            key="careloop_manual_fcm_token",
+            height=100,
+            placeholder="Paste the long FCM registration token here",
+        )
+        if st.button("Save iPhone notification device", key="save_manual_fcm_token"):
+            cleaned_token = str(manual_fcm_token or "").strip()
+            if len(cleaned_token) < 50:
+                st.error("That token looks incomplete. Copy the full device token and paste it here.")
+            elif save_fcm_token(email, cleaned_token, "iOS Home Screen web app (manual link)"):
+                st.success("Your iPhone is registered and linked to this Careloop account.")
+            else:
+                st.error(
+                    "Careloop could not save this device token. Check the Firebase Admin "
+                    "connection in Streamlit Secrets and try again."
+                )
 
     now = datetime.now(ZoneInfo("Asia/Kolkata"))
     today_text = now.date().isoformat()
