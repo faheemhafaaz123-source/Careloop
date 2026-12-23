@@ -7,7 +7,7 @@ import random
 import secrets
 import hmac
 import base64
-from datetime import datetime, date, time as dt_time, timedelta
+from datetime import datetime, date, time as dt_time, timedelta, timezone
 from zoneinfo import ZoneInfo
 from io import BytesIO
 import wave
@@ -176,6 +176,44 @@ with open(os.path.join(FCM_COMPONENT_DIR, "index.html"), "w", encoding="utf-8") 
     _fcm_component_file.write(_FCM_COMPONENT_HTML)
 CARELOOP_FCM_COMPONENT = components.declare_component("careloop_fcm_register", path=FCM_COMPONENT_DIR)
 
+# Persistent sign-in component. The browser stores only a random opaque token;
+# the matching hash and expiry are kept server-side in Firestore.
+AUTH_STORAGE_DIR = os.path.join(BASE_DIR, "careloop_auth_storage")
+os.makedirs(AUTH_STORAGE_DIR, exist_ok=True)
+_AUTH_STORAGE_HTML = r"""<!doctype html>
+<html><head><meta charset="utf-8"></head><body>
+<script>
+(function(){
+  const STORAGE_KEY = 'careloop_persistent_session_v1';
+  function setValue(value){
+    window.parent.postMessage({isStreamlitMessage:true,type:'streamlit:setComponentValue',value:value},'*');
+  }
+  window.addEventListener('message', function(event){
+    const message = event.data || {};
+    if(message.type !== 'streamlit:render') return;
+    const args = message.args || {};
+    try {
+      if(args.clear_token){
+        localStorage.removeItem(STORAGE_KEY);
+        setValue({ready:true,token:'',action:'cleared'});
+      } else if(typeof args.store_token === 'string' && args.store_token.length > 20){
+        localStorage.setItem(STORAGE_KEY,args.store_token);
+        setValue({ready:true,token:args.store_token,action:'stored'});
+      } else {
+        setValue({ready:true,token:localStorage.getItem(STORAGE_KEY)||'',action:'loaded'});
+      }
+    } catch(error) {
+      setValue({ready:true,token:'',action:'error',error:String(error && error.name || 'storage_error')});
+    }
+  });
+  window.parent.postMessage({isStreamlitMessage:true,type:'streamlit:componentReady',apiVersion:1},'*');
+  window.parent.postMessage({isStreamlitMessage:true,type:'streamlit:setFrameHeight',height:0},'*');
+})();
+</script></body></html>"""
+with open(os.path.join(AUTH_STORAGE_DIR, "index.html"), "w", encoding="utf-8") as _auth_storage_file:
+    _auth_storage_file.write(_AUTH_STORAGE_HTML)
+CARELOOP_AUTH_STORAGE = components.declare_component("careloop_auth_storage", path=AUTH_STORAGE_DIR)
+
 # Unified ChatGPT-like composer: thumbnail previews and message share one Send action.
 CHAT_COMPOSER_DIR = os.path.join(BASE_DIR, "careloop_chat_composer")
 os.makedirs(CHAT_COMPOSER_DIR, exist_ok=True)
@@ -327,6 +365,8 @@ UI_EN = {
     "profile": "Profile",
     "user_management": "User Management",
     "logout": "Log out",
+    "remember_me": "Keep me signed in on this device for 30 days",
+    "remember_me_help": "Uncheck this on a shared or public device.",
     "welcome": "Your everyday care starts here.",
     "language": "App language",
     "login": "Log in",
@@ -494,6 +534,140 @@ def get_firestore_client():
         # Never print service-account contents or private key material.
         print(f"Careloop Firestore initialization failed: {type(exc).__name__}: {exc}")
         return None
+
+
+# ============================================================
+# Persistent browser sign-in (30-day sliding session)
+# ============================================================
+AUTH_SESSION_DAYS = 30
+
+
+def _auth_session_doc_id(raw_token):
+    return hashlib.sha256(str(raw_token).encode("utf-8")).hexdigest()
+
+
+def create_persistent_login_session(user, is_creator=False):
+    """Create a browser session in Firestore and return its raw browser token."""
+    client = get_firestore_client()
+    if client is None:
+        return None
+    try:
+        raw_token = secrets.token_urlsafe(48)
+        now = datetime.now(timezone.utc)
+        client.collection("login_sessions").document(
+            _auth_session_doc_id(raw_token)
+        ).set({
+            "email": str(user.get("email", "")).strip().lower(),
+            "name": str(user.get("name", "Careloop User"))[:120],
+            "is_creator": bool(is_creator),
+            "created_at": now,
+            "last_seen_at": now,
+            "expires_at": now + timedelta(days=AUTH_SESSION_DAYS),
+            "active": True,
+        })
+        return raw_token
+    except Exception as exc:
+        print(f"Careloop persistent login creation failed: {type(exc).__name__}: {exc}")
+        return None
+
+
+def restore_persistent_login_session(raw_token):
+    """Validate a browser token, sliding its expiry forward by 30 days."""
+    if not raw_token or len(str(raw_token)) < 30:
+        return None
+    client = get_firestore_client()
+    if client is None:
+        return None
+    try:
+        ref = client.collection("login_sessions").document(
+            _auth_session_doc_id(raw_token)
+        )
+        snap = ref.get()
+        if not snap.exists:
+            return None
+        data = snap.to_dict() or {}
+        expires_at = data.get("expires_at")
+        if not data.get("active", True) or not expires_at:
+            ref.delete()
+            return None
+        if expires_at.tzinfo is None:
+            expires_at = expires_at.replace(tzinfo=timezone.utc)
+        now = datetime.now(timezone.utc)
+        if expires_at <= now:
+            ref.delete()
+            return None
+        email = str(data.get("email", "")).strip().lower()
+        name = str(data.get("name", "")).strip()
+        if not email or not name:
+            ref.delete()
+            return None
+        ref.set({
+            "last_seen_at": now,
+            "expires_at": now + timedelta(days=AUTH_SESSION_DAYS),
+        }, merge=True)
+        return {
+            "user": {"email": email, "name": name},
+            "is_creator": bool(data.get("is_creator", False)),
+        }
+    except Exception as exc:
+        print(f"Careloop persistent login restore failed: {type(exc).__name__}: {exc}")
+        return None
+
+
+def revoke_persistent_login_session(raw_token):
+    """Revoke one browser session, including its Firestore token record."""
+    if not raw_token:
+        return
+    client = get_firestore_client()
+    if client is None:
+        return
+    try:
+        client.collection("login_sessions").document(
+            _auth_session_doc_id(raw_token)
+        ).delete()
+    except Exception as exc:
+        print(f"Careloop persistent logout failed: {type(exc).__name__}: {exc}")
+
+
+
+def handle_browser_auth_storage():
+    """Load/store/clear the persistent token in this browser's local storage."""
+    store_token = st.session_state.get("_careloop_auth_store_token", "")
+    clear_token = bool(st.session_state.get("_careloop_auth_clear_token", False))
+    result = CARELOOP_AUTH_STORAGE(
+        store_token=store_token,
+        clear_token=clear_token,
+        key="careloop_persistent_auth_storage",
+        default=None,
+    )
+    if not isinstance(result, dict) or not result.get("ready"):
+        return
+
+    action = result.get("action")
+    if action == "stored":
+        st.session_state.pop("_careloop_auth_store_token", None)
+    elif action == "cleared":
+        st.session_state.pop("_careloop_auth_clear_token", None)
+
+    # A newly signed-in user is already authenticated in this Streamlit session;
+    # the component's next render confirms that its token was written locally.
+    if st.session_state.get("user"):
+        return
+    if action != "loaded":
+        return
+
+    saved_token = str(result.get("token", "") or "")
+    if not saved_token:
+        return
+    restored = restore_persistent_login_session(saved_token)
+    if restored:
+        st.session_state.user = restored["user"]
+        st.session_state.is_creator = restored["is_creator"]
+        st.session_state._careloop_persistent_token = saved_token
+        st.session_state._careloop_force_dashboard = True
+    else:
+        st.session_state._careloop_auth_clear_token = True
+        st.rerun()
 
 
 
@@ -2317,11 +2491,28 @@ def auth_screen(client):
         with tab_login:
             email = st.text_input(tr("email"), key="login_email")
             password = st.text_input(tr("password"), type="password", key="login_password")
+            remember_me = st.checkbox(
+                tr("remember_me"),
+                value=True,
+                key="remember_me_on_device",
+                help=tr("remember_me_help"),
+            )
             if st.button(tr("login"), use_container_width=True):
                 user = authenticate(email, password)
                 if user:
                     st.session_state.user = user
                     st.session_state.is_creator = False
+                    if remember_me:
+                        persistent_token = create_persistent_login_session(user, is_creator=False)
+                        if persistent_token:
+                            st.session_state._careloop_persistent_token = persistent_token
+                            st.session_state._careloop_auth_store_token = persistent_token
+                        else:
+                            st.warning(
+                                "You are signed in for this visit, but Careloop could not save a "
+                                "30-day browser session. Check Firebase Admin / Firestore configuration."
+                            )
+                    st.session_state._careloop_force_dashboard = True
                     st.rerun()
                 else:
                     st.error(tr("login_error"))
@@ -2342,8 +2533,18 @@ def auth_screen(client):
         if not expected:
             st.error(tr("creator_config_missing"))
         elif hmac.compare_digest(creator_code, str(expected)):
-            st.session_state.user = {"name": creator_name, "email": creator_email}
+            creator_user = {"name": creator_name, "email": creator_email}
+            st.session_state.user = creator_user
             st.session_state.is_creator = True
+            persistent_token = create_persistent_login_session(creator_user, is_creator=True)
+            if persistent_token:
+                st.session_state._careloop_persistent_token = persistent_token
+                st.session_state._careloop_auth_store_token = persistent_token
+            else:
+                st.warning(
+                    "Creator access is active for this visit, but persistent sign-in could not be saved."
+                )
+            st.session_state._careloop_force_dashboard = True
             st.rerun()
         else:
             st.error(tr("wrong_creator_code"))
@@ -3823,6 +4024,9 @@ def main():
     if "is_creator" not in st.session_state:
         st.session_state.is_creator = False
 
+    # Restore a previously authenticated browser before showing the login screen.
+    handle_browser_auth_storage()
+
     client = get_client()
     st.session_state.client = client
 
@@ -3869,18 +4073,31 @@ def main():
         ]
         if st.session_state.get("is_creator", False):
             pages.append(tr("user_management"))
-        page = st.radio("Menu", pages, label_visibility="collapsed")
+        if st.session_state.pop("_careloop_force_dashboard", False):
+            st.session_state["careloop_navigation_page"] = tr("dashboard")
+        if st.session_state.get("careloop_navigation_page") not in pages:
+            st.session_state["careloop_navigation_page"] = tr("dashboard")
+        page = st.radio(
+            "Menu", pages, label_visibility="collapsed", key="careloop_navigation_page"
+        )
 
         if st.session_state.get("is_creator", False):
             st.caption("🔐 " + tr("creator_badge"))
 
         if st.button(tr("logout"), use_container_width=True):
+            revoke_persistent_login_session(
+                st.session_state.get("_careloop_persistent_token", "")
+            )
             for key in list(st.session_state.keys()):
                 if key not in ["language", "ui_translations"]:
                     st.session_state.pop(key, None)
             st.session_state.user = None
             st.session_state.is_creator = False
-            for key in ["chat_history", "chat_owner_key", "active_conversation_id", "chat_history_loaded", "chat_storage_error"]:
+            st.session_state._careloop_auth_clear_token = True
+            for key in [
+                "chat_history", "chat_owner_key", "active_conversation_id",
+                "chat_history_loaded", "chat_storage_error", "careloop_navigation_page",
+            ]:
                 st.session_state.pop(key, None)
             st.rerun()
 
